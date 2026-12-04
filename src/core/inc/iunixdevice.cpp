@@ -35,6 +35,26 @@
 
 namespace iShell {
 
+// Peers are told apart by user; without a known user the peer only counts toward global limits.
+static bool peerUser(int fd, uid_t* uid)
+{
+#if defined(SO_PEERCRED)
+    struct ucred credentials;
+    socklen_t length = sizeof(credentials);
+    if (0 != ::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length))
+        return false;
+    *uid = credentials.uid;
+    return true;
+#elif defined(IX_OS_MAC) || defined(IX_OS_BSD4)
+    gid_t gid;
+    return 0 == ::getpeereid(fd, uid, &gid);
+#else
+    IX_UNUSED(fd);
+    IX_UNUSED(uid);
+    return false;
+#endif
+}
+
 /// @brief Internal EventSource for Unix domain socket transport monitoring
 class iUnixEventSource : public iEventSource
 {
@@ -153,7 +173,7 @@ public:
         }
 
         if (hasError) {
-            ilog_warn("[", unixDev->peerAddress(), "] Socket error occurred fd:", m_pollFd.fd, " events:", m_pollFd.revents, " error: ", hasError);
+            ilog_debug("[", unixDev->peerAddress(), "] Socket error occurred fd:", m_pollFd.fd, " events:", m_pollFd.revents, " error: ", hasError);
             IEMIT unixDev->errorOccurred(INC_ERROR_CHANNEL);
             return false;
         }
@@ -251,12 +271,13 @@ int iUnixDevice::connectToPath(const iString& path)
     strncpy(serverAddr.sun_path, path.toUtf8().constData(), sizeof(serverAddr.sun_path) - 1);
 
     // Connect
-    ilog_info("[] Connection in progress to", path);
+    ilog_debug("[] Connection in progress to ", path);
     int result = ::connect(m_sockfd, (struct sockaddr*)&serverAddr, sizeof(serverAddr));
     if (result < 0) {
-        if (errno != EINPROGRESS) {
+        const int error = errno;
+        if (error != EINPROGRESS) {
             close();
-            ilog_error("[] Connect failed:", errno);
+            ilog_error("[] Connect to ", path, " failed: ", error);
             return INC_ERROR_CONNECTION_FAILED;
         }
 
@@ -266,7 +287,7 @@ int iUnixDevice::connectToPath(const iString& path)
     }
 
     // Only emit connected() if already connected (immediate connection)
-    ilog_info("[] Connected immediately to", path);
+    ilog_debug("[] Connected immediately to ", path);
     iIODevice::open(iIODevice::ReadWrite | iIODevice::Unbuffered);
     configEventAbility(true, false);
     IEMIT connected();
@@ -364,9 +385,21 @@ void iUnixDevice::acceptConnection()
 
     int clientFd = ::accept(m_sockfd, IX_NULLPTR, IX_NULLPTR);
     if (clientFd < 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            ilog_error("[", peerAddress(), "] Accept failed:", errno);
+        const int error = errno;
+        switch (classifySocketError(error)) {
+        case FAILURE_RETRY:
+            break;
+        case FAILURE_TRANSIENT:
+            ilog_debug("[", peerAddress(), "] Accept dropped a failed connection:", error);
+            break;
+        case FAILURE_RESOURCE:
+            ilog_debug("[", peerAddress(), "] Accept out of resources:", error);
+            IEMIT errorOccurred(INC_ERROR_RESOURCE_UNAVAILABLE);
+            break;
+        default:
+            ilog_error("[", peerAddress(), "] Accept failed:", error);
             IEMIT errorOccurred(INC_ERROR_CONNECTION_FAILED);
+            break;
         }
         return;
     }
@@ -381,6 +414,12 @@ void iUnixDevice::acceptConnection()
     iUnixDevice* clientDevice = new iUnixDevice(ROLE_CLIENT);
     clientDevice->m_sockfd = clientFd;
     clientDevice->m_socketPath = m_socketPath + " (client)";
+
+    uid_t uid = 0;
+    if (peerUser(clientFd, &uid))
+        clientDevice->setPeerIdentity(iINCPeerKey(iINCPeerKey::KIND_USER, uid), uid == ::geteuid());
+    else
+        clientDevice->setPeerIdentity(iINCPeerKey(), true);
 
     // Set non-blocking
     clientDevice->setNonBlocking(true);
@@ -397,7 +436,7 @@ void iUnixDevice::acceptConnection()
     // Accepted connections are already established, monitor read events only
     clientDevice->configEventAbility(true, false);
 
-    ilog_info("[", peerAddress(), "] Accepted connection on ", m_socketPath);
+    ilog_debug("[", peerAddress(), "] Accepted connection on ", m_socketPath);
 
     // Emit newConnection signal with the client device
     // NOTE: Caller (e.g., iINCServer) must call startEventMonitoring() on client device
@@ -501,19 +540,26 @@ ssize_t iUnixDevice::readImpl(char* data, xint64 maxlen, int* fd) {
     
     if (bytesRead == 0) {
         if (m_eventSource) m_eventSource->detach();
-        ilog_info("[", peerAddress(), "] Connection closed by peer");
+        ilog_debug("[", peerAddress(), "] Connection closed by peer");
         IEMIT errorOccurred(INC_ERROR_DISCONNECTED);
         return -1;
     }
     
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    const int error = errno;
+    if (error == EAGAIN || error == EWOULDBLOCK) {
         return 0; // Indicate retry
     }
     
     if (m_eventSource) m_eventSource->detach();
-    ilog_error("[", peerAddress(), "] recvmsg failed:", errno);
+    ilog_debug("[", peerAddress(), "] recvmsg failed:", error);
     IEMIT errorOccurred(INC_ERROR_DISCONNECTED);
     return -1;
+}
+
+void iUnixDevice::shutdownWrite()
+{
+    if (m_sockfd >= 0)
+        ::shutdown(m_sockfd, SHUT_WR);
 }
 
 void iUnixDevice::close()
@@ -629,7 +675,7 @@ void iUnixDevice::handleConnectionComplete()
     iIODevice::open(iIODevice::ReadWrite | iIODevice::Unbuffered);
     configEventAbility(true, false);
 
-    ilog_info("[", peerAddress(), "] Connected to", m_socketPath);
+    ilog_debug("[", peerAddress(), "] Connected to ", m_socketPath);
     IEMIT connected();
 }
 
@@ -702,7 +748,7 @@ xint64 iUnixDevice::writeMessage(const iINCMessage& msg, xint64 offset)
     if (bytesWritten >= 0) {
         if (fdToSend >= 0) {
             m_lastSentFd = fdToSend;
-            ilog_info("[", peerAddress(), "][", msg.channelID(), "][", msg.sequenceNumber(),
+            ilog_debug("[", peerAddress(), "][", msg.channelID(), "][", msg.sequenceNumber(),
                     "] Sent msg with FD=", fdToSend, " via SCM_RIGHTS");
         }
         
@@ -710,14 +756,15 @@ xint64 iUnixDevice::writeMessage(const iINCMessage& msg, xint64 offset)
     }
 
     // bytesWritten < 0 and error occur
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    const int error = errno;
+    if (error == EAGAIN || error == EWOULDBLOCK) {
         return 0;
     }
 
     if (m_eventSource) {
         m_eventSource->detach();
     }
-    ilog_error("[", peerAddress(), "] writeMessage failed:", errno);
+    ilog_debug("[", peerAddress(), "] writeMessage failed:", error);
     IEMIT errorOccurred(INC_ERROR_DISCONNECTED);
     return -1;
 }
@@ -766,11 +813,11 @@ void iUnixDevice::processRx()
 
     if (receivedFd >= 0) {
         if (m_pendingFd >= 0) {
-            ilog_warn("[", peerAddress(), "] Replacing unconsumed FD ", m_pendingFd, " with ", receivedFd);
+            ilog_notice("[", peerAddress(), "] Replacing unconsumed FD ", m_pendingFd, " with ", receivedFd);
             ::close(m_pendingFd);
         }
         m_pendingFd = receivedFd;
-        ilog_info("[", peerAddress(), "] Buffered Recv FD=", receivedFd);
+        ilog_debug("[", peerAddress(), "] Buffered Recv FD=", receivedFd);
     }
 
     // Parse and emit all complete messages from the buffer
@@ -790,8 +837,9 @@ void iUnixDevice::processRx()
         xint32 payloadLength = msg.parseHeader(
             iByteArrayView(bufData + consumed, sizeof(iINCMessageHeader)));
 
+        // The owner reports the error: a server counts it against the peer, a client gives up the attempt
         if (payloadLength < 0) {
-            ilog_error("[", peerAddress(), "] Invalid message header");
+            ilog_debug("[", peerAddress(), "] Invalid message header");
             m_recvBuffer.clear();
             if (m_pendingFd >= 0) { ::close(m_pendingFd); m_pendingFd = -1; }
             IEMIT errorOccurred(INC_ERROR_PROTOCOL_ERROR);
@@ -799,7 +847,7 @@ void iUnixDevice::processRx()
         }
 
         if (payloadLength > iINCMessageHeader::MAX_MESSAGE_SIZE) {
-            ilog_error("[", peerAddress(), "] Message too large: ", payloadLength);
+            ilog_debug("[", peerAddress(), "] Message too large: ", payloadLength);
             m_recvBuffer.clear();
             if (m_pendingFd >= 0) { ::close(m_pendingFd); m_pendingFd = -1; }
             IEMIT errorOccurred(INC_ERROR_MESSAGE_TOO_LARGE);
@@ -818,7 +866,7 @@ void iUnixDevice::processRx()
         // Attach pending FD to the first complete message that arrives with it
         if (m_pendingFd >= 0) {
             msg.setExtFd(m_pendingFd);
-            ilog_info("[", peerAddress(), "] Attached FD=", m_pendingFd, " to msg seq=", msg.sequenceNumber());
+            ilog_debug("[", peerAddress(), "] Attached FD=", m_pendingFd, " to msg seq=", msg.sequenceNumber());
             m_pendingFd = -1;
         }
 

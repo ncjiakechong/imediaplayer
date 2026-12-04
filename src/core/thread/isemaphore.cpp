@@ -31,7 +31,7 @@ void iSemaphore::acquire(int n)
     IX_ASSERT(n >= 0);
     iMutex::ScopedLock locker(m_mutex);
     while (n > m_avail)
-        m_cond.wait(*locker.mutex(), -1);
+        m_cond.wait(m_mutex, -1);
 
     m_avail -= n;
 }
@@ -46,7 +46,7 @@ void iSemaphore::release(int n)
 
 int iSemaphore::available() const
 {
-    iMutex::ScopedLock locker(const_cast<iMutex&>(m_mutex));
+    iMutex::ScopedLock locker(m_mutex);
     return m_avail;
 }
 
@@ -73,7 +73,7 @@ bool iSemaphore::tryAcquire(int n, int timeout)
     iMutex::ScopedLock locker(m_mutex);
     xint64 remainingTime = timer.remainingTime();
     while ((n > m_avail) && remainingTime != 0) {
-        if (m_cond.wait(*locker.mutex(), (long)remainingTime) != 0 && n > m_avail)
+        if (m_cond.wait(m_mutex, (long)remainingTime) != 0 && n > m_avail)
             return false;
 
         remainingTime = timer.remainingTime();

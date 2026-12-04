@@ -108,7 +108,9 @@ public:
     /// @param addr Destination address
     /// @return Bytes sent, or -1 on error
     xint64 sendTo(iUDPClientDevice* client, const iINCMessage& msg);
-    iByteArray receiveFrom(iUDPClientDevice* client, xint64* readErr);
+    /// Reads one datagram. A listener hands it to the peer of its source, announcing a new source
+    /// with newConnection() first, and returns an empty array; called by processRx()
+    iByteArray receiveFrom(xint64* readErr);
     
     /// Remove client from tracking (called when client device closes)
     /// @param client Client device pointer
@@ -117,9 +119,12 @@ public:
     // iIODevice interface
     bool isSequential() const IX_OVERRIDE { return true; }
     xint64 bytesAvailable() const IX_OVERRIDE;
+    /// A listener also ends its peers: each one reports INC_ERROR_DISCONNECTED to its owner, the
+    /// receiver of newConnection(), which closes it. Peers are never deleted here.
     void close() IX_OVERRIDE;
 
     bool isLocal() const IX_OVERRIDE;
+    bool isDatagram() const IX_OVERRIDE { return true; }
 
     int getSocketError();
 
@@ -145,6 +150,7 @@ private:
     bool setSocketOptions();
     void updatePeerInfo(const struct sockaddr_storage& addr);
     void updateLocalInfo();
+    void closePeers();
 
     int                 m_sockfd;
     int                 m_addrFamily;   ///< AF_INET or AF_INET6
@@ -158,7 +164,6 @@ private:
     int                 m_monitorEvents;
 
     // Multi-client support (server mode only)
-    iUDPClientDevice*   m_pendingClient;               ///< First client device waiting for address info
     #if __cplusplus >= 201103L
     typedef std::unordered_map<xuint64, iUDPClientDevice*> ClientMap;
     #else

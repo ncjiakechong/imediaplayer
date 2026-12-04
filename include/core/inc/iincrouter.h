@@ -24,6 +24,7 @@
 
 #include <core/inc/iincserver.h>
 #include <core/utils/istring.h>
+#include <core/utils/iregularexpression.h>
 
 namespace iShell {
 
@@ -47,7 +48,8 @@ public:
 
     /// Add a route: clients whose transport address matches fromPattern
     /// will be routed to toTarget. First matching route wins.
-    /// @param fromPattern Regex pattern matched against normalised client address
+    /// @param fromPattern Regex pattern matched against normalised client address;
+    ///        a pattern that does not compile is logged and the route is not added
     /// @param toTarget    Absolute server URL (e.g. "tcp://127.0.0.1:5000")
     void addRoute(const iStringView& fromPattern, const iStringView& toTarget);
 
@@ -121,8 +123,8 @@ private:
     /// Find bridge by downstream connection ID
     ClientBridge* findBridge(xuint32 connId);
 
-    /// Clean up and remove a bridge
-    void removeBridge(xuint32 connId);
+    /// Clean up and remove a bridge; its upstream is told BYEBYE with errorCode
+    void removeBridge(xuint32 connId, xint32 errorCode);
 
     /// Handle upstream connected: send handshake
     void handleUpstreamConnected(ClientBridge* bridge);
@@ -143,7 +145,7 @@ private:
     /// Route table entry: fromPattern matches client transport address,
     /// toTarget is the absolute URL of the upstream server.
     struct RouteEntry {
-        iString fromPattern;   ///< Regex pattern matching client transport address
+        iRegularExpression fromPattern;  ///< Compiled by addRoute(), matches the client transport address
         iString toTarget;      ///< Absolute URL of the target server
     };
 

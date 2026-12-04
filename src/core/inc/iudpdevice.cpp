@@ -23,6 +23,7 @@
 #include <core/kernel/ieventsource.h>
 #include <core/kernel/ieventdispatcher.h>
 #include <core/utils/isharedptr.h>
+#include <core/utils/ivarlengtharray.h>
 #include <core/io/ilog.h>
 
 #include "inc/iudpdevice.h"
@@ -115,18 +116,6 @@ public:
         bool hasError = (m_pollFd.revents & IX_IO_ERR) != 0;
         
         m_pollFd.revents = 0;
-        if (readReady && (udp->role() == iUDPDevice::ROLE_SERVER) 
-            && udp->m_addrToChannel.empty() && !udp->m_pendingClient) {
-            udp->m_pendingClient = new iUDPClientDevice(udp);
-            IEMIT udp->newConnection(udp->m_pendingClient);
-            // Rejected: drop the datagram that announced it, or it is announced again forever
-            if (m_device && !udp->m_pendingClient) {
-                char discard;
-                ::recv(udp->m_sockfd, &discard, sizeof(discard), MSG_DONTWAIT);
-            }
-            return true;  // Return here - protocol stack not ready yet, wait for next dispatch
-        }
-
         if (readReady) {
             udp->processRx();
             if (!m_device) return true;
@@ -135,9 +124,22 @@ public:
         if (writeReady) {
             IEMIT udp->bytesWritten(0);
             if (!m_device) return true;
+
+            // Peers send through this socket, so its writability resumes every peer waiting to write.
+            // A resumed send may close peers, so each one is re-found by address.
+            iVarLengthArray<xuint64, 16> waiting;
+            for (iUDPDevice::ClientMap::const_iterator it = udp->m_addrToChannel.begin(); it != udp->m_addrToChannel.end(); ++it) {
+                if (it->second->eventAbility() & IX_IO_OUT) waiting.append(it->first);
+            }
+            for (int i = 0; i < waiting.size(); ++i) {
+                iUDPDevice::ClientMap::const_iterator it = udp->m_addrToChannel.find(waiting[i]);
+                if (it == udp->m_addrToChannel.end()) continue;
+                IEMIT it->second->bytesWritten(0);
+                if (!m_device) return true;
+            }
         }
         if (hasError) {
-            ilog_warn("[", udp->peerAddress(), "] Socket error occurred fd:", m_pollFd.fd, " events:", m_pollFd.revents, " error: ", hasError);
+            ilog_debug("[", udp->peerAddress(), "] Socket error occurred fd:", m_pollFd.fd, " events:", m_pollFd.revents, " error: ", hasError);
             IEMIT udp->errorOccurred(INC_ERROR_CHANNEL);
             return false;
         }
@@ -160,7 +162,6 @@ iUDPDevice::iUDPDevice(Role role, iObject *parent)
     , m_isConnected(false)
     , m_eventSource(IX_NULLPTR)
     , m_monitorEvents(0)
-    , m_pendingClient(IX_NULLPTR)
 {
 }
 
@@ -204,11 +205,12 @@ int iUDPDevice::connectToHost(const iString& host, xuint16 port)
 
     // UDP "connect" - sets default destination, doesn't establish connection
     int result = ::connect(m_sockfd, addrResult->ai_addr, addrResult->ai_addrlen);
+    const int error = (result < 0) ? errno : 0;
     ::freeaddrinfo(addrResult);
 
     if (result < 0) {
         close();
-        ilog_error("[] UDP connect failed:", errno);
+        ilog_error("[] UDP connect to ", host, " failed:", error);
         return INC_ERROR_CONNECTION_FAILED;
     }
 
@@ -232,7 +234,7 @@ int iUDPDevice::connectToHost(const iString& host, xuint16 port)
     m_eventSource = new iUDPEventSource(this);
     configEventAbility(true, false);
 
-    ilog_info("[] UDP connected to ", host, ":", port);
+    ilog_debug("[] UDP connected to ", host, ":", port);
     IEMIT connected();
 
     return INC_OK;
@@ -356,7 +358,7 @@ iByteArray iUDPDevice::readData(xint64 /*maxlen*/, xint64* readErr)
     return iByteArray();
 }
 
-iByteArray iUDPDevice::receiveFrom(iUDPClientDevice* client, xint64* readErr)
+iByteArray iUDPDevice::receiveFrom(xint64* readErr)
 {
     iByteArray result;
     // Always allocate full INCMessage size to avoid truncation
@@ -376,41 +378,33 @@ iByteArray iUDPDevice::receiveFrom(iUDPClientDevice* client, xint64* readErr)
             return result;
         }
 
-        // Check if this is a new client
-        xuint64 addrSrcKey = packAddrKey(srcAddr);
-        if (client && addrSrcKey == client->addrKey()) {
-            // Same address, return data directly
-            return result;
-        }
-
         if (readErr) *readErr = 0;
+        xuint64 addrSrcKey = packAddrKey(srcAddr);
         ClientMap::iterator it = m_addrToChannel.find(addrSrcKey);
         if (it != m_addrToChannel.end()) {
-            // Data from a different client - route to its buffer
+            // Data from a known client - route to it
             it->second->receivedData(result);
-            return iByteArray();  // Return empty - data cached in other client's buffer
-        }
-
-        // New client - this is the pending client's first packet
-        if (client && client->addrKey() == 0) {
-            IX_ASSERT(client == m_pendingClient);
-            m_pendingClient = IX_NULLPTR;
-            client->updateClientInfo(srcAddr);
-            m_addrToChannel[addrSrcKey] = client;
-            client->receivedData(result);
             return iByteArray();
         }
 
-        // Fallback: create new client on-the-fly (shouldn't happen in two-stage pattern)
+        // A new source becomes a peer with its address known, as an accepted stream does; it must
+        // open with a handshake where the listener requires one
+        if (!acceptsNewPeer(result.constData(), result.size()))
+            return iByteArray();
+
+        // The owner admits or refuses the peer right away and may even close or delete this listener;
+        // processRx() holds a reference on the event source, which tells whether the listener survived
+        iUDPEventSource* source = static_cast<iUDPEventSource*>(m_eventSource);
         iUDPClientDevice* newClient = new iUDPClientDevice(this, srcAddr);
         m_addrToChannel[addrSrcKey] = newClient;
-        IX_ASSERT(IX_NULLPTR == m_pendingClient);
         IEMIT newConnection(newClient);
+        if (!source->udpDevice())
+            return iByteArray();
         it = m_addrToChannel.find(addrSrcKey);
         if (it == m_addrToChannel.end() || it->second != newClient)
             return iByteArray();
-        newClient->receivedData(result);  // Cache first packet
-        return iByteArray();  // Return empty - data cached in new client's buffer
+        newClient->receivedData(result);
+        return iByteArray();
     } while (false);
 
     if (bytesRead == 0) {
@@ -420,14 +414,18 @@ iByteArray iUDPDevice::receiveFrom(iUDPClientDevice* client, xint64* readErr)
     }
 
     // bytesRead < 0 - error occurred
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        // No data available - normal for non-blocking socket
+    const int error = errno;
+    const SocketFailure failure = classifySocketError(error);
+    // A listener serves every peer, so one peer's ICMP error or a brief shortage must not stop it
+    if ((FAILURE_RETRY == failure) || ((ROLE_SERVER == role()) && (FAILURE_FATAL != failure))) {
+        if (FAILURE_RETRY != failure)
+            ilog_debug("[", peerAddress(), "] UDP read skipped:", error);
         if (readErr) *readErr = 0;
         return iByteArray();
     }
 
     if (readErr) *readErr = -1;
-    ilog_error("[", peerAddress(), "] UDP read failed:", errno);
+    ilog_debug("[", peerAddress(), "] UDP read failed:", error);
     IEMIT errorOccurred(INC_ERROR_DISCONNECTED);
     return iByteArray();
 }
@@ -478,11 +476,12 @@ xint64 iUDPDevice::sendTo(iUDPClientDevice* client, const iINCMessage& msg)
     }
 
     // bytesSent < 0 - error occurred
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    const int error = errno;
+    if (error == EAGAIN || error == EWOULDBLOCK) {
         return 0;  // Would block
     }
 
-    ilog_error("[", peerAddress(), "] UDP sendto failed:", errno);
+    ilog_debug("[", peerAddress(), "] UDP sendto failed:", error);
     return -1;
 }
 
@@ -504,7 +503,7 @@ void iUDPDevice::processRx()
     // Limit iterations to avoid starving other event sources
     static const int MAX_BATCH = 64;
     for (int i = 0; i < MAX_BATCH; ++i) {
-        iByteArray data = receiveFrom(m_pendingClient, IX_NULLPTR);
+        iByteArray data = receiveFrom(IX_NULLPTR);
         if (!source->udpDevice()) break;
         if (data.isEmpty() || data.size() < static_cast<int>(sizeof(iINCMessageHeader))) break;
 
@@ -534,11 +533,7 @@ void iUDPDevice::close()
         m_sockfd = -1;
     }
 
-    if (m_pendingClient) {
-        // Owned by the newConnection() receiver; closing it makes removeClient() forget it
-        m_pendingClient->close();
-        m_pendingClient = IX_NULLPTR;
-    }
+    closePeers();
 
     m_isConnected = false;
     m_addrToChannel.clear();
@@ -552,6 +547,24 @@ void iUDPDevice::close()
     // Call base class close (resets m_openMode to NotOpen)
     iIODevice::close();
     IEMIT disconnected();
+}
+
+void iUDPDevice::closePeers()
+{
+    // Like a stream whose socket failed, each peer reports the loss and its owner closes it;
+    // one the owner leaves open is closed here. An owner may close or delete any peer meanwhile,
+    // which removes it from the table, so each one is looked up again before it is touched.
+    iVarLengthArray<xuint64, 16> peers;
+    for (ClientMap::const_iterator it = m_addrToChannel.begin(); it != m_addrToChannel.end(); ++it)
+        peers.append(it->first);
+    for (int i = 0; i < peers.size(); ++i) {
+        ClientMap::const_iterator it = m_addrToChannel.find(peers[i]);
+        if (it == m_addrToChannel.end()) continue;
+        iUDPClientDevice* peer = it->second;
+        IEMIT peer->errorOccurred(INC_ERROR_DISCONNECTED);
+        if (m_addrToChannel.find(peers[i]) != m_addrToChannel.end())
+            peer->close();
+    }
 }
 
 bool iUDPDevice::startEventMonitoring(iEventDispatcher* dispatcher)
@@ -750,8 +763,6 @@ bool iUDPDevice::isLoopback(const struct sockaddr_storage& ss)
 
 void iUDPDevice::removeClient(iUDPClientDevice* client)
 {
-    if (m_pendingClient == client)
-        m_pendingClient = IX_NULLPTR;
     ClientMap::iterator it = m_addrToChannel.find(client->addrKey());
     if (it != m_addrToChannel.end()) {
         m_addrToChannel.erase(it);

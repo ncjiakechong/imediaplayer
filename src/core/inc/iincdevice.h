@@ -13,9 +13,30 @@
 #include <core/io/iiodevice.h>
 #include <core/inc/iincmessage.h>
 
+struct sockaddr_storage;
+
 namespace iShell {
 
 class iEventDispatcher;
+
+/// @brief Who a peer is for the server's per-client limits
+/// @details An IPv4 address, the /64 prefix of an IPv6 address (a host usually owns a whole
+///          prefix), or the user of a local peer; null while the peer is unknown.
+struct iINCPeerKey
+{
+    enum Kind { KIND_NONE, KIND_IPV4, KIND_IPV6, KIND_USER };
+
+    iINCPeerKey() : value(0), kind(KIND_NONE) {}
+    iINCPeerKey(Kind k, xuint64 v) : value(v), kind(k) {}
+
+    bool isNull() const { return KIND_NONE == kind; }
+    bool operator==(const iINCPeerKey& other) const { return (kind == other.kind) && (value == other.value); }
+    bool operator!=(const iINCPeerKey& other) const { return !(*this == other); }
+    bool operator<(const iINCPeerKey& other) const { return (kind != other.kind) ? (kind < other.kind) : (value < other.value); }
+
+    xuint64 value;  ///< Host-order IPv4 address, IPv6 prefix or user id
+    Kind kind;
+};
 
 /// @brief Base class for INC transport devices
 /// @details Provides common interface for TCP and Pipe devices
@@ -28,6 +49,17 @@ public:
         ROLE_CLIENT,    ///< Client connection (connect to remote)
         ROLE_SERVER     ///< Server socket (accept connections)
     };
+
+    /// @brief What a failed socket call means for a server that keeps serving other peers
+    enum SocketFailure {
+        FAILURE_RETRY,      ///< Nothing to do yet (EAGAIN)
+        FAILURE_TRANSIENT,  ///< Only this call or this peer failed
+        FAILURE_RESOURCE,   ///< The process or system ran out of descriptors or memory
+        FAILURE_FATAL       ///< The socket itself is unusable
+    };
+
+    /// Classifies the errno of a failed accept() or recv()
+    static SocketFailure classifySocketError(int error);
 
     /// @brief Constructor
     /// @param role Device role (client or server)
@@ -45,6 +77,24 @@ public:
 
     /// get connction is in local domain
     virtual bool isLocal() const = 0;
+
+    /// Datagram transports carry every peer of a listener over the listener's one socket
+    virtual bool isDatagram() const { return false; }
+
+    /// Client identity the server's per-client limits count against
+    const iINCPeerKey& peerKey() const { return m_peerKey; }
+
+    /// Loopback peers and peers running as the server's own user only count toward global limits
+    bool isTrustedPeer() const { return m_trustedPeer; }
+
+    /// Stream transports send a FIN after the queued data and keep reading; others ignore it
+    virtual void shutdownWrite() {}
+
+    /// Listener only: a datagram from an unknown peer is dropped unless it starts a HANDSHAKE
+    void setHandshakeRequired(bool required) { m_handshakeRequired = required; }
+
+    /// Datagrams dropped because an unknown peer did not start with a HANDSHAKE
+    xuint64 rejectedDatagrams() const { return m_rejectedDatagrams; }
 
     /// Start async event monitoring (attach EventSource to dispatcher)
     /// @details Must be called AFTER connecting signals to ensure no events are missed.
@@ -82,8 +132,21 @@ public:
 
     void customer(xintptr action);
 
+protected:
+    void setPeerIdentity(const iINCPeerKey& key, bool trusted);
+
+    /// Identity of an IP peer; loopback peers are trusted
+    void setPeerIdentity(const struct sockaddr_storage& address);
+
+    /// For a listener, whether a datagram from an unknown peer may open a connection
+    bool acceptsNewPeer(const char* data, xint64 size);
+
 private:
     Role m_role;  ///< Device role (client or server)
+    bool m_trustedPeer;
+    bool m_handshakeRequired;
+    xuint64 m_rejectedDatagrams;
+    iINCPeerKey m_peerKey;
 
     IX_DISABLE_COPY(iINCDevice)
 };

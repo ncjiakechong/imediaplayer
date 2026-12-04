@@ -82,7 +82,6 @@ public:
 
     iMediaTimeRange availablePlaybackRanges() const;
 
-    std::multimap<iByteArray ,iVariant> tags() const { return m_tags; }
     std::multimap<iString,iVariant> streamProperties(int streamNumber) const;
     int streamCount() const { return m_streamProperties.size(); }
     iMediaStreamsControl::StreamType streamType(int streamNumber);
@@ -129,10 +128,9 @@ public: // signals
     void videoAvailableChanged(bool videoAvailable);
     void bufferingProgressChanged(int percentFilled);
     void playbackFinished();
-    void tagsChanged();
     void streamsChanged();
     void seekableChanged(bool seekable);
-    void error(int errorNum, const iString &errorString);
+    void error(int errorNum, iString errorString);
     void invalidMedia();
     void playbackRateChanged(xreal rate);
     void rendererChanged();
@@ -146,7 +144,6 @@ private:
     void setSeekable(bool);
     void finishVideoOutputChange();
     void updateVideoRenderer();
-    void updateVideoResolutionTag();
     void updateVolume();
     void updateMuted();
     void updateDuration();
@@ -205,7 +202,6 @@ private:
 
     iGstAppSrc *m_appSrc;
 
-    std::multimap<iByteArray, iVariant> m_tags;
     std::list< std::multimap<iString,iVariant> > m_streamProperties;
     std::list<iMediaStreamsControl::StreamType> m_streamTypes;
     std::multimap<iMediaStreamsControl::StreamType, int> m_playbin2StreamOffset;

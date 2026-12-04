@@ -41,7 +41,8 @@ public:
         else getRecur()->~recursive_mutex();
     }
 
-    inline int lockImpl() {
+    // The primitive itself: the analysis cannot see that m_fast selects the same mutex for unlock.
+    IX_NO_THREAD_SAFETY_ANALYSIS inline int lockImpl() {
         if (m_fast) { getFast()->lock(); return 0; }
         else { getRecur()->lock(); return 0; }
     }
@@ -60,7 +61,7 @@ public:
         return -1;
     }
 
-    inline int unlockImpl() {
+    IX_NO_THREAD_SAFETY_ANALYSIS inline int unlockImpl() {
         if (m_fast) { getFast()->unlock(); return 0; }
         else { getRecur()->unlock(); return 0; }
     }

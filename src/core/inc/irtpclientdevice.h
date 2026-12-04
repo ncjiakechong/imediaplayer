@@ -35,6 +35,7 @@ public:
 
     iString peerAddress(bool withScheme = false) const IX_OVERRIDE;
     bool isLocal() const IX_OVERRIDE;
+    bool isDatagram() const IX_OVERRIDE { return true; }
     xint64 bytesAvailable() const IX_OVERRIDE;
     void close() IX_OVERRIDE;
 

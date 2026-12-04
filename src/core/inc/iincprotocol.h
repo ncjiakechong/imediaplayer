@@ -61,7 +61,14 @@ public:
 
     /// Send message (queued if device not ready)
     /// @return iINCOperation pointer for tracking the request, or nullptr on error
+    /// @note A request repeating the sequence of one still in flight is not sent; its operation
+    ///       fails with INC_ERROR_SEQUENCE_ERROR, as the reply belongs to the one in flight
     iSharedDataPointer<iINCOperation> sendMessage(const iINCMessage& msg);
+
+    /// Sends a message whose reply no operation here waits for, such as a request forwarded for
+    /// another peer that waits itself, or a keepalive probe that only needs traffic back; a request
+    /// the receiver never answers leaves nothing behind
+    void forwardMessage(const iINCMessage& msg);
 
     /// Send binary data with zero-copy optimization via shared memory
     /// @param channel Channel identifier for routing
@@ -70,6 +77,16 @@ public:
     /// @note Attempts zero-copy via iMemExport if data is backed by iMemBlock.
     ///       Copy fallback is fire-and-forget and allocates no iINCOperation.
     iSharedDataPointer<iINCOperation> sendBinaryData(xuint32 channel, bool broadcast, xint64 pos, const iByteArray& data);
+
+    /// Memory from @a pool that sendBinaryData() sends without copying, or a null array when the
+    /// pool cannot provide @a size bytes
+    /// @note The array holds the only reference, so data() writes the block in place; once the block
+    ///       is shared, as with a sent array, data() copies it first like for any shared array.
+    static iByteArray acquireBuffer(iMemPool* pool, xsizetype size);
+
+    /// Queues an INC_MSG_BYEBYE telling the peer that this side closes the connection, and why
+    /// @note Nothing is sent once the device closed
+    void sendByebye(xuint32 channel, xint32 errorCode);
 
     /// Flush send queue (write pending messages)
     void flush();
@@ -83,6 +100,22 @@ public:
 
     /// Get runtime metrics for this protocol instance
     const iINCMetrics& metrics() const { return m_metrics; }
+    iINCMetrics& metrics() { return m_metrics; }
+
+    /// Coarse monotonic time (ns) since queued data last made write progress, or 0 when nothing waits
+    xint64 writeBlockedSince() const { return m_writeBlockedSince; }
+
+    /// Decides whether a binary frame may still go out on a channel
+    typedef bool (*ChannelFilter)(void* owner, xuint32 channel);
+
+    /// sendBinaryData() frames for channels the filter refuses are dropped once they reach this
+    /// protocol's thread, which is where the owner keeps its channel table; their operations fail
+    /// with INC_ERROR_CHANNEL. Set and cleared on that thread.
+    void setChannelFilter(ChannelFilter filter, void* owner);
+
+    /// Half-closes the device once everything queued so far is written; messages sent after
+    /// this are dropped with INC_ERROR_DISCONNECTED
+    void closeWrite();
 
     /// Release operation and associated resources (e.g. SHM slots)
     /// Called when operation is cancelled or timed out by the user
@@ -106,14 +139,17 @@ private:
     void onMessageReceived(const iINCMessage& msg);
     void onReadyWrite();
     void onDeviceConnected();  // Handle device connected signal
-    iSharedDataPointer<iINCOperation> sendMessageWithBlock(const iINCMessage& msg, xuint32 blockId);
-    void sendMessageImpl(iINCMessage msg, iSharedDataPointer<iINCOperation> op);
+    /// @param filtered A sendBinaryData() frame, which the channel filter checks
+    /// @param tracked Whether a request gets an operation that waits for its reply
+    iSharedDataPointer<iINCOperation> sendMessageWithBlock(const iINCMessage& msg, xuint32 blockId, bool filtered, bool tracked);
+    void sendMessageImpl(iINCMessage msg, iSharedDataPointer<iINCOperation> op, bool filtered);
 
     /// Process received binary data message
     void processBinaryDataMessage(const iINCMessage& msg);
-    
     bool processDirectBinaryData(const iINCMessage& msg, xuint32 channel, xuint32 seqNum, bool broadcast, xint64& pos);
     bool processSHMBinaryData(const iINCMessage& msg, xuint32 channel, xuint32 seqNum, bool broadcast, xint64& pos);
+    /// Counts a received binary frame that cannot be delivered, and refuses it unless the sender waits for no answer
+    void rejectBinaryFrame(xuint32 channel, xuint32 seqNum, bool broadcast);
 
     static void operationDeleter(iINCOperation* op, void* userData);
     void releaseLease(iINCOperation* op);
@@ -138,6 +174,12 @@ private:
 
     // Partial write buffer (for incomplete writes)
     xint64                  m_partialSendOffset;  ///< Bytes already sent
+    xint64                  m_writeBlockedSince;
+    bool                    m_writeClosing;       ///< closeWrite() was called
+    bool                    m_writeShut;          ///< The device was half-closed
+
+    ChannelFilter           m_channelFilter;
+    void*                   m_channelFilterOwner;
 
     // Shared memory support for zero-copy binary transfer
     iByteArray              m_pollName;

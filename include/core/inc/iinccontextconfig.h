@@ -62,6 +62,7 @@ public:
     bool disableSharedMemory() const { return m_disableSharedMemory; }
     void setDisableSharedMemory(bool disable) { m_disableSharedMemory = disable; }
 
+    /// Size of this context's shared memory pool, at most 1 GiB; a server may lower it but never raise it
     xuint32 sharedMemorySize() const { return m_sharedMemorySize; }
     void setSharedMemorySize(xuint32 size) { m_sharedMemorySize = size; }
 
@@ -87,14 +88,23 @@ public:
     bool autoReconnect() const { return m_autoReconnect; }
     void setAutoReconnect(bool enable) { m_autoReconnect = enable; }
 
+    /// Base delay of the reconnect backoff: retry n waits a random time up to
+    /// min(maxReconnectIntervalMs, reconnectIntervalMs * 2^n)
     int reconnectIntervalMs() const { return m_reconnectIntervalMs; }
     void setReconnectIntervalMs(int interval) { m_reconnectIntervalMs = interval; }
 
+    /// Upper bound of the reconnect backoff
+    int maxReconnectIntervalMs() const { return m_maxReconnectIntervalMs; }
+    void setMaxReconnectIntervalMs(int interval) { m_maxReconnectIntervalMs = interval; }
+
+    /// Reconnect attempts after a connection is lost or fails, reset once connected
     int maxReconnectAttempts() const { return m_maxReconnectAttempts; }
     void setMaxReconnectAttempts(int attempts) { m_maxReconnectAttempts = attempts; }
 
     // ===== Timeouts =====
 
+    /// Time one connection attempt may take, from transport connect to completed handshake;
+    /// <= 0 uses 3000 ms, since an attempt without a limit could wait forever
     int connectTimeoutMs() const { return m_connectTimeoutMs; }
     void setConnectTimeoutMs(int timeout) { m_connectTimeoutMs = timeout; }
 
@@ -132,6 +142,7 @@ private:
     // Auto-connect behavior
     bool m_autoReconnect;
     int m_reconnectIntervalMs;
+    int m_maxReconnectIntervalMs;
     int m_maxReconnectAttempts;
 
     // Timeouts

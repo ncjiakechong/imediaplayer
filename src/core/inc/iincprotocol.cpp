@@ -54,6 +54,11 @@ iINCProtocol::iINCProtocol(iINCDevice* device, bool passthrough, iObject* parent
     , m_isPassthrough(passthrough)
     , m_cachedPeerMemFd(-1)
     , m_partialSendOffset(0)
+    , m_writeBlockedSince(0)
+    , m_writeClosing(false)
+    , m_writeShut(false)
+    , m_channelFilter(IX_NULLPTR)
+    , m_channelFilterOwner(IX_NULLPTR)
     , m_opPool(new iINCOperationPool(128))
     , m_deleteGuard(IX_NULLPTR)
 {
@@ -134,15 +139,20 @@ void iINCProtocol::releaseLease(iINCOperation* op)
 
 iSharedDataPointer<iINCOperation> iINCProtocol::sendMessage(const iINCMessage& msg)
 {
-    return sendMessageWithBlock(msg, 0);
+    return sendMessageWithBlock(msg, 0, false, true);
 }
 
-iSharedDataPointer<iINCOperation> iINCProtocol::sendMessageWithBlock(const iINCMessage& msg, xuint32 blockId)
+void iINCProtocol::forwardMessage(const iINCMessage& msg)
+{
+    sendMessageWithBlock(msg, 0, false, false);
+}
+
+iSharedDataPointer<iINCOperation> iINCProtocol::sendMessageWithBlock(const iINCMessage& msg, xuint32 blockId, bool filtered, bool tracked)
 {
     // Create operation for tracking this request
     iSharedDataPointer<iINCOperation> op;
     do {
-        if ((msg.type() & 0x1) || (msg.flags() & INC_MSG_FLAG_NOACK) || msg.type() == INC_MSG_EVENT) break;
+        if (!tracked || (msg.type() & 0x1) || (msg.flags() & INC_MSG_FLAG_NOACK) || msg.type() == INC_MSG_EVENT) break;
 
         iINCOperation* tmpOp = m_opPool->m_list.pop(IX_NULLPTR);
         m_opPool->ref();
@@ -173,14 +183,34 @@ iSharedDataPointer<iINCOperation> iINCProtocol::sendMessageWithBlock(const iINCM
         return op;
     }
 
-    invokeMethod(this, &iINCProtocol::sendMessageImpl, msg, op);
+    invokeMethod(this, &iINCProtocol::sendMessageImpl, msg, op, filtered);
     return op;
 }
 
-void iINCProtocol::sendMessageImpl(iINCMessage msg, iSharedDataPointer<iINCOperation> op)
+void iINCProtocol::sendMessageImpl(iINCMessage msg, iSharedDataPointer<iINCOperation> op, bool filtered)
 {
     if (op && op->m_blockID && op->getState() != iINCOperation::STATE_RUNNING) {
         releaseLease(op.data());
+        return;
+    }
+
+    // The channel and operation tables belong to this thread, so a message is checked against them
+    // only here; a request repeating a sequence in flight would leave the operation waiting for it unanswered
+    xint32 refusal = INC_OK;
+    if (m_writeClosing)
+        refusal = INC_ERROR_DISCONNECTED;
+    else if (filtered && m_channelFilter && !m_channelFilter(m_channelFilterOwner, msg.channelID()))
+        refusal = INC_ERROR_CHANNEL;
+    else if (op && (m_operations.find(msg.sequenceNumber()) != m_operations.end()))
+        refusal = INC_ERROR_SEQUENCE_ERROR;
+
+    if (INC_OK != refusal) {
+        ilog_debug("[", m_device->peerAddress(), "][", msg.channelID(), "][", msg.sequenceNumber(),
+                    "] Message type ", msg.type(), " not sent, error ", refusal);
+        if (op) {
+            releaseLease(op.data());
+            op->setResult(refusal, iByteArray());
+        }
         return;
     }
 
@@ -188,9 +218,9 @@ void iINCProtocol::sendMessageImpl(iINCMessage msg, iSharedDataPointer<iINCOpera
     do {
         if (m_sendQueue.size() < INC_MAX_SEND_QUEUE) break;
 
-        ilog_warn("[", m_device->peerAddress(), "][", msg.channelID(), "][", msg.sequenceNumber(),
-                    "] Send queue full, dropping message");
         m_metrics.onSendQueueDrop();
+        ilog_notice("[", m_device->peerAddress(), "][", msg.channelID(), "][", msg.sequenceNumber(),
+                    "] Send queue full, dropping message");
 
         if (op) {
             releaseLease(op.data());
@@ -210,6 +240,31 @@ void iINCProtocol::sendMessageImpl(iINCMessage msg, iSharedDataPointer<iINCOpera
     m_metrics.onMessageSent(msg.payload().size());
     m_metrics.onSendQueueDepth(m_sendQueue.size());
     onReadyWrite();
+}
+
+iByteArray iINCProtocol::acquireBuffer(iMemPool* pool, xsizetype size)
+{
+    iMemBlock* block = (pool && (size > 0)) ? iMemBlock::new4Pool(pool, static_cast<size_t>(size)) : IX_NULLPTR;
+    if (!block)
+        return iByteArray();
+
+    // Terminated like any array iByteArray allocates itself; new4Pool() keeps room for it past the capacity.
+    char* data = static_cast<char*>(block->data().value());
+    data[size] = '\0';
+    // A new block is unreferenced; the array takes the only reference.
+    iByteArray::DataPointer view(static_cast<iTypedArrayData<char>*>(block), data, size);
+    return iByteArray(view);
+}
+
+void iINCProtocol::sendByebye(xuint32 channel, xint32 errorCode)
+{
+    if (!m_device || !m_device->isOpen())
+        return;
+
+    iINCMessage byebye(INC_MSG_BYEBYE, channel, 0);
+    byebye.setFlags(INC_MSG_FLAG_NOACK);
+    byebye.payload().putInt32(errorCode);
+    sendMessage(byebye);
 }
 
 iSharedDataPointer<iINCOperation> iINCProtocol::sendBinaryData(xuint32 channel, bool broadcast, xint64 pos, const iByteArray& data)
@@ -238,7 +293,8 @@ iSharedDataPointer<iINCOperation> iINCProtocol::sendBinaryData(xuint32 channel, 
         size_t offset, size;
         int exportResult = memExport->put(block, &memType, &blockId, &shmId, &memfd_fd, &offset, &size);
         if (exportResult != 0) {
-            ilog_info("[", m_device->peerAddress(), "][", channel, "][", seqNum, "] Failed to put binary via SHM, error=", exportResult);
+            // A peer that holds on to its blocks fills the export table; every send then lands here
+            ilog_debug("[", m_device->peerAddress(), "][", channel, "][", seqNum, "] Failed to put binary via SHM, error=", exportResult);
             break;
         }
 
@@ -263,7 +319,7 @@ iSharedDataPointer<iINCOperation> iINCProtocol::sendBinaryData(xuint32 channel, 
         m_metrics.onShmHit();
         m_metrics.onBinaryFrameSent(data.size());
         // A local cancellation cannot revoke a reference already handed to the peer.
-        return sendMessageWithBlock(msg, blockId);
+        return sendMessageWithBlock(msg, blockId, true, true);
     } while (false);
 
     // Fallback to data copy using type-safe API
@@ -281,7 +337,7 @@ iSharedDataPointer<iINCOperation> iINCProtocol::sendBinaryData(xuint32 channel, 
     }
 
     ilog_verbose("[", m_device->peerAddress(), "][", channel, "][", seqNum, "] Sending binary data via copy: size=", msg.payload().size(), " bytes");
-    return sendMessage(msg);
+    return sendMessageWithBlock(msg, 0, true, true);
 }
 
 void iINCProtocol::releaseOperation(iINCOperation* op)
@@ -298,6 +354,26 @@ void iINCProtocol::releaseOperation(iINCOperation* op)
 void iINCProtocol::flush()
 {
     invokeMethod(this, &iINCProtocol::onReadyWrite);
+}
+
+void iINCProtocol::setChannelFilter(ChannelFilter filter, void* owner)
+{
+    m_channelFilter = filter;
+    m_channelFilterOwner = owner;
+}
+
+void iINCProtocol::closeWrite()
+{
+    if (m_writeClosing)
+        return;
+
+    // The half-closed connection still reads: the peer's FIN ends it, and unread input would turn the close into a reset
+    m_writeClosing = true;
+    m_device->configEventAbility(true, !m_sendQueue.empty());
+    if (m_sendQueue.empty()) {
+        m_writeShut = true;
+        m_device->shutdownWrite();
+    }
 }
 
 /// Callback for memory export revoke notification
@@ -401,6 +477,7 @@ void iINCProtocol::cancelAllOperations(int errorCode)
 {
     while (!m_sendQueue.empty()) m_sendQueue.pop();
     m_partialSendOffset = 0;
+    m_writeBlockedSince = 0;
 
     // Cancel all pending operations so callers are not left waiting forever.
     // Called from iINCConnection::close() when the connection is shutting down.
@@ -435,7 +512,13 @@ void iINCProtocol::onReadyWrite()
     while (true) {
         // Queue empty
         if (m_sendQueue.empty()) {
+            m_writeBlockedSince = 0;
             m_device->configEventAbility(true, false);
+            // The FIN goes out behind everything queued before closeWrite()
+            if (m_writeClosing && !m_writeShut) {
+                m_writeShut = true;
+                m_device->shutdownWrite();
+            }
             return;
         }
 
@@ -447,7 +530,8 @@ void iINCProtocol::onReadyWrite()
         const xint64 totalSize = sizeof(iINCMessageHeader) + msg.payload().size();
         xint64 written = m_device->writeMessage(msg, m_partialSendOffset);
         if (written < 0) {
-            ilog_error("[", m_device->peerAddress(), "][", channel, "][", sequence, "] Failed to write message");
+            // The device already logged why
+            ilog_debug("[", m_device->peerAddress(), "][", channel, "][", sequence, "] Failed to write message");
             if (!m_sendQueue.empty()) m_sendQueue.pop();
             m_partialSendOffset = 0;
             OperationsMap::iterator operation = request ? m_operations.find(sequence) : m_operations.end();
@@ -466,6 +550,9 @@ void iINCProtocol::onReadyWrite()
 
         m_partialSendOffset += written;
         if (m_partialSendOffset < totalSize) {
+            // A peer that stops reading is measured from the last write that made progress
+            if ((written > 0) || (0 == m_writeBlockedSince))
+                m_writeBlockedSince = iDeadlineTimer::current(CoarseTimer).deadlineNSecs();
             // Partial write - wait for next writes
             m_device->configEventAbility(true, true);
             return;
@@ -474,6 +561,8 @@ void iINCProtocol::onReadyWrite()
         // Complete write - pop message and continue loop
         m_sendQueue.pop();
         m_partialSendOffset = 0;
+        // A stall of the next message counts from this progress, not from an earlier one
+        m_writeBlockedSince = 0;
     }
 }
 
@@ -488,15 +577,9 @@ bool iINCProtocol::processDirectBinaryData(const iINCMessage& msg, xuint32 chann
         if (msg.payload().getInt64(pos) && msg.payload().getBytes(data) &&msg.payload().eof())
             break;
 
-        ilog_error("[", m_device->peerAddress(), "][", channel, "][", seqNum,
+        ilog_notice("[", m_device->peerAddress(), "][", channel, "][", seqNum,
                     "] Failed to read binary data from payload");
-
-        if (broadcast)
-            return true;
-
-        iINCMessage reply(INC_MSG_BINARY_DATA_ACK, channel, seqNum);
-        reply.payload().putInt32(-1);
-        sendMessage(reply);
+        rejectBinaryFrame(channel, seqNum, broadcast);
         return true;
     } while (false);
 
@@ -510,11 +593,9 @@ bool iINCProtocol::processDirectBinaryData(const iINCMessage& msg, xuint32 chann
 bool iINCProtocol::processSHMBinaryData(const iINCMessage& msg, xuint32 channel, xuint32 seqNum, bool broadcast, xint64& pos)
 {
     if (!m_memImport) {
-        ilog_error("[", m_device->peerAddress(), "][", channel, "][", seqNum,
+        ilog_notice("[", m_device->peerAddress(), "][", channel, "][", seqNum,
                     "] Received SHM reference but memory import not configured");
-        iINCMessage reply(INC_MSG_BINARY_DATA_ACK, channel, seqNum);
-        reply.payload().putInt32(-1);
-        sendMessage(reply);
+        rejectBinaryFrame(channel, seqNum, broadcast);
         return true;
     }
 
@@ -527,28 +608,22 @@ bool iINCProtocol::processSHMBinaryData(const iINCMessage& msg, xuint32 channel,
         || !msg.payload().getUint32(shmId)
         || !msg.payload().getUint64(offset64)
         || !msg.payload().getUint64(size64)
-        || !msg.payload().eof()) {
-        ilog_error("[", m_device->peerAddress(), "][", channel, "][", seqNum,
+        || !msg.payload().eof()
+        || offset64 > (std::numeric_limits<size_t>::max)()
+        || size64 > static_cast<xuint64>((std::numeric_limits<xsizetype>::max)())) {
+        ilog_notice("[", m_device->peerAddress(), "][", channel, "][", seqNum,
                     "] Invalid SHM reference payload");
-        iINCMessage reply(INC_MSG_BINARY_DATA_ACK, channel, seqNum);
-        reply.payload().putInt32(-1);
-        sendMessage(reply);
+        rejectBinaryFrame(channel, seqNum, broadcast);
         return true;
     }
-
-    if (offset64 > (std::numeric_limits<size_t>::max)()
-        || size64 > static_cast<xuint64>((std::numeric_limits<xsizetype>::max)()))
-        return true;
 
     // Import the memory block
     iMemBlock* importedBlock = m_memImport->get(static_cast<MemType>(memTypeU32), blockId, shmId, m_cachedPeerMemFd,
                                                 static_cast<size_t>(offset64), static_cast<size_t>(size64), false);
     if (!importedBlock) {
-        ilog_error("[", m_device->peerAddress(), "][", channel, "][", seqNum,
+        ilog_notice("[", m_device->peerAddress(), "][", channel, "][", seqNum,
                     "] Failed to import memory block: blockId=", blockId, ", shmId=", shmId);
-        iINCMessage reply(INC_MSG_BINARY_DATA_ACK, channel, seqNum);
-        reply.payload().putInt32(-1);
-        sendMessage(reply);
+        rejectBinaryFrame(channel, seqNum, broadcast);
         return true;
     }
 
@@ -561,6 +636,17 @@ bool iINCProtocol::processSHMBinaryData(const iINCMessage& msg, xuint32 channel,
     m_metrics.onBinaryFrameRecv(size64);
     IEMIT binaryDataReceived(channel, seqNum, broadcast, pos, iByteArray(dp));
     return true;
+}
+
+void iINCProtocol::rejectBinaryFrame(xuint32 channel, xuint32 seqNum, bool broadcast)
+{
+    m_metrics.onBinaryFrameInvalid();
+    if (broadcast)
+        return;
+
+    iINCMessage reply(INC_MSG_BINARY_DATA_ACK, channel, seqNum);
+    reply.payload().putInt32(-1);
+    sendMessage(reply);
 }
 
 void iINCProtocol::binaryDataReceived(xuint32 channel, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data)

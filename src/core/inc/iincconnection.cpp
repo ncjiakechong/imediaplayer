@@ -8,11 +8,15 @@
 /// @author  ncjiakechong@gmail.com
 /////////////////////////////////////////////////////////////////
 
+#include <limits>
+
 #include <core/inc/iincconnection.h>
 #include <core/inc/iincserver.h>
 #include <core/inc/iincoperation.h>
 #include <core/inc/iincmessage.h>
 #include <core/inc/iincerror.h>
+#include <core/kernel/ideadlinetimer.h>
+#include <core/kernel/ievent.h>
 #include <core/io/ilog.h>
 
 #include "inc/iincdevice.h"
@@ -22,6 +26,9 @@
 #define ILOG_TAG "ix_inc"
 
 namespace iShell {
+
+/// How long a connection that said BYEBYE waits for its client to hang up
+static const int BYEBYE_LINGER_MS = 1000;
 
 iINCChannel::iINCChannel(iObject* parent)
     : iObject(parent)
@@ -42,6 +49,8 @@ iINCConnection::iINCConnection(iINCDevice* device, xuint32 connId)
     , m_connId(connId)
     , m_peerProtocol(0)
     , m_handshake(IX_NULLPTR)
+    , m_lingerTimer(0)
+    , m_closing(false)
 {
     // Create protocol handler for this device
     m_protocol = new iINCProtocol(device, false, this);
@@ -162,7 +171,7 @@ void iINCConnection::addSubscription(const iString& pattern)
     }
 
     m_subscriptions.push_back(pattern);
-    ilog_info("[", m_peerName, "] Subscribed to: ", pattern);
+    ilog_debug("[", m_peerName, "] Subscribed to: ", pattern);
 }
 
 void iINCConnection::removeSubscription(const iString& pattern)
@@ -170,17 +179,64 @@ void iINCConnection::removeSubscription(const iString& pattern)
     std::vector<iString>::iterator it = std::find(m_subscriptions.begin(), m_subscriptions.end(), pattern);
     if (it != m_subscriptions.end()) {
         m_subscriptions.erase(it);
-        ilog_info("[", m_peerName, "] Unsubscribed from: ", pattern);
+        ilog_debug("[", m_peerName, "] Unsubscribed from: ", pattern);
     }
 }
 
 void iINCConnection::close()
 {
+    // Killed here too, so a connection adopted from a finished IO thread still returns its timer id
+    if (m_lingerTimer) {
+        killTimer(m_lingerTimer);
+        m_lingerTimer = 0;
+    }
+
     if (m_protocol && m_protocol->device() && m_protocol->device()->isOpen()) {
         m_protocol->cancelAllOperations(INC_ERROR_DISCONNECTED);
         m_protocol->device()->close();
         IEMIT disconnected(this);
     }
+}
+
+void iINCConnection::sendByebye(xint32 errorCode)
+{
+    if (m_protocol)
+        m_protocol->sendByebye(m_connId, errorCode);
+}
+
+void iINCConnection::byebye(xint32 errorCode)
+{
+    if (m_closing || !isConnected())
+        return;
+
+    m_closing = true;
+    sendByebye(errorCode);
+    // A failed write closes the connection on the spot
+    if (!isConnected())
+        return;
+
+    if (m_protocol->device()->isDatagram()) {
+        close();
+        return;
+    }
+
+    // Closing with unread input would reset the connection, which can destroy the BYEBYE before the
+    // client reads it; a FIN behind it lets the client read everything and hang up first
+    m_protocol->closeWrite();
+    m_lingerTimer = startTimer(BYEBYE_LINGER_MS, 0, CoarseTimer);
+    if (!m_lingerTimer)
+        close();
+}
+
+bool iINCConnection::event(iEvent* e)
+{
+    if ((iEvent::Timer == e->type()) && m_lingerTimer && (static_cast<iTimerEvent*>(e)->timerId() == m_lingerTimer)) {
+        // The client kept the connection open past the grace period
+        close();
+        return true;
+    }
+
+    return iObject::event(e);
 }
 
 void iINCConnection::setHandshakeHandler(iINCHandshake* handshake)
@@ -216,7 +272,7 @@ xuint32 iINCConnection::registerChannel(iINCChannel* channel)
     }
 
     m_channels[channel->channelId()] = channel;
-    ilog_info("[", m_peerName, "][", channel->channelId(), "] Allocated channel, mode=", channel->mode());
+    ilog_debug("[", m_peerName, "][", channel->channelId(), "] Allocated channel, mode=", channel->mode());
     return channel->channelId();
 }
 
@@ -224,40 +280,91 @@ iINCChannel* iINCConnection::unregisterChannel(xuint32 channelId)
 {
     ChannelMap::iterator it = m_channels.find(channelId);
     if (it == m_channels.end()) {
-        ilog_warn("[", m_peerName, "][", channelId, "] Channel not found for connection");
+        // A peer may close a channel twice, or one it never had
+        ilog_debug("[", m_peerName, "][", channelId, "] Channel not found for connection");
         return IX_NULLPTR;
     }
 
-    ilog_info("[", m_peerName, "][", channelId, "] Released channel");
+    ilog_debug("[", m_peerName, "][", channelId, "] Released channel");
     iINCChannel* channel = it->second;
     m_channels.erase(it);
     return channel;
 }
 
-iINCChannel* iINCConnection::findChannel(xuint32 channelId)
+iINCChannel::Mode iINCConnection::channelMode(xuint32 channelId) const
 {
-    ChannelMap::iterator it = m_channels.find(channelId);
-    if (it == m_channels.end()) {
-        return IX_NULLPTR;
+    ChannelMap::const_iterator it = m_channels.find(channelId);
+    return (it != m_channels.end()) ? it->second->mode() : iINCChannel::MODE_NONE;
+}
+
+bool iINCConnection::isReadableChannel(void* connection, xuint32 channelId)
+{
+    return 0 != (static_cast<const iINCConnection*>(connection)->channelMode(channelId) & iINCChannel::MODE_READ);
+}
+
+void iINCConnection::filterOutgoingFrames(bool enable)
+{
+    m_protocol->setChannelFilter(enable ? &iINCConnection::isReadableChannel : IX_NULLPTR, enable ? this : IX_NULLPTR);
+}
+
+iINCConnection::CallAdmission iINCConnection::admitCall(xuint32 seqNum, int limit, xint64 timeout)
+{
+    if (limit <= 0)
+        return CALL_ADMITTED;
+
+    // A call nobody answered in time stops counting, so a server that drops calls locks no client out for good
+    PendingCalls::Queue& queue = m_pendingCalls.queue;
+    PendingCalls::Index& index = m_pendingCalls.index;
+    const xint64 now = iDeadlineTimer::current(CoarseTimer).deadlineNSecs();
+    while (!queue.empty() && (queue.front().expiry <= now)) {
+        index.erase(queue.front().sequence);
+        queue.pop_front();
     }
 
-    return it->second;
+    // Clients never reuse the sequence of a call still waiting, but a datagram may arrive twice
+    if (index.find(seqNum) != index.end())
+        return CALL_REPEATED;
+
+    if (static_cast<int>(index.size()) >= limit)
+        return CALL_REFUSED;
+
+    PendingCalls::Call call;
+    call.expiry = (timeout > 0) ? (now + timeout) : std::numeric_limits<xint64>::max();
+    call.sequence = seqNum;
+    index[seqNum] = queue.insert(queue.end(), call);
+    return CALL_ADMITTED;
+}
+
+void iINCConnection::deliverReply(iINCMessage reply)
+{
+    PendingCalls::Index::iterator it = m_pendingCalls.index.find(reply.sequenceNumber());
+    if (it != m_pendingCalls.index.end()) {
+        m_pendingCalls.queue.erase(it->second);
+        m_pendingCalls.index.erase(it);
+    }
+
+    m_protocol->sendMessage(reply);
 }
 
 void iINCConnection::clearChannels()
 {
-    while (!m_channels.empty()) {
-        ChannelMap::iterator it = m_channels.begin();
+    // A channel's destructor never finds itself or its siblings in a table being walked
+    ChannelMap channels;
+    channels.swap(m_channels);
+    for (ChannelMap::iterator it = channels.begin(); it != channels.end(); ++it)
         delete it->second;
-        m_channels.erase(it);
-    }
 }
 
 void iINCConnection::onBinaryDataReceived(xuint32 channelId, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data)
 {
-    ChannelMap::iterator it = m_channels.find(channelId);
+    // A connection that said BYEBYE takes no more work
+    if (m_closing)
+        return;
+
+    ChannelMap::const_iterator it = m_channels.find(channelId);
     if (it == m_channels.end()) {
-        ilog_warn("[", m_peerName, "][", channelId, "] invalid channel for binary data received");
+        m_protocol->metrics().onBinaryFrameUnknownChannel();
+        ilog_notice("[", m_peerName, "][", channelId, "] invalid channel for binary data received");
         if (broadcast) return;
 
         iINCMessage reply(INC_MSG_BINARY_DATA_ACK, channelId, seqNum);

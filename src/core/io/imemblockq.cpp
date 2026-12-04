@@ -273,6 +273,7 @@ xint64 iMemBlockQueue::push(const iByteArray& uchunk)
 
                 /* Drop it from the new entry */
                 p->index = q->index + (xint64) d;
+                p->chunk.data_ptr().setBegin(p->chunk.data_ptr().begin() + d);
                 p->chunk.data_ptr().size -= d;
 
                 /* Add it to the list */

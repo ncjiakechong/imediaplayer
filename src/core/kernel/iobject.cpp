@@ -344,17 +344,17 @@ iObject::~iObject()
         _iConnection *node = m_senders;
         while (node) {
             iObject *sender = const_cast<iObject*>(node->_sender);
-            // Send disconnectNotify before removing the connection from sender's connection list.
-            // This ensures any eventual destructor of sender will block on getting receiver's lock
-            // and not finish until we release it.
             iMutex *m = &sender->m_signalSlotLock;
             node->_prev = &node;
+            // Pin while holding our lock: the sender needs that lock to unlink node, so its destructor waits for us.
+            ++sender->m_inFlight;
             bool needToUnlock = iOrderedMutexLocker::relock(signalSlotMutex, m);
             //the node has maybe been removed while the mutex was unlocked in relock?
             if ((IX_NULLPTR == node) || node->_sender != sender) {
                 // We hold the wrong mutex
                 IX_ASSERT(needToUnlock);
                 m->unlock();
+                --sender->m_inFlight;
                 continue;
             }
 
@@ -402,6 +402,7 @@ iObject::~iObject()
             if (needToUnlock)
                 m->unlock();
 
+            --sender->m_inFlight;
             oldNode->deref();
         }
 
@@ -640,6 +641,12 @@ void iObject::setParent(iObject *o)
     if (o == m_parent)
         return;
 
+    // object hierarchies are constrained to a single thread, but ignore the thread object itself
+    if (o && (m_threadData != o->m_threadData) && (this != m_threadData->thread)) {
+        ilog_warn("Cannot set parent, new parent is in a different thread");
+        return;
+    }
+
     if (m_parent) {
         if (m_wasDeleted
             && m_parent->m_isDeletingChildren
@@ -648,13 +655,18 @@ void iObject::setParent(iObject *o)
             // cleared our entry in parent->children.
         } else {
             iObjectList::iterator it = std::find(m_parent->m_children.begin(), m_parent->m_children.end(), this);
-            if (m_parent->m_isDeletingChildren && (it != m_parent->m_children.end())) {
+            if (it == m_parent->m_children.end()) {
+                // already unlinked: a ChildRemoved handler is reparenting us from the outer call
+            } else if (m_parent->m_isDeletingChildren) {
                 *it = IX_NULLPTR;
             } else {
-                m_parent->m_children.erase(it);
-                // remove children
+                iObject* oldParent = m_parent;
+                oldParent->m_children.erase(it);
                 iChildEvent e(iEvent::ChildRemoved, this);
-                m_parent->event(&e);
+                oldParent->event(&e);
+                // The handler reparented us itself, and that nested call already finished the move.
+                if (m_parent != oldParent)
+                    return;
             }
         }
     }
@@ -662,14 +674,6 @@ void iObject::setParent(iObject *o)
     m_parent = o;
 
     if (m_parent) {
-        // object hierarchies are constrained to a single thread, but ignoal thread itself
-        if ((m_threadData != m_parent->m_threadData) && (this != m_threadData->thread)) {
-            ilog_warn("Cannot set parent, new parent is in a different thread");
-            m_parent = IX_NULLPTR;
-            return;
-        }
-
-        // object hierarchies are constrained to a single thread
         m_parent->m_children.push_back(this);
         iChildEvent e(iEvent::ChildAdded, this);
         m_parent->event(&e);
@@ -978,7 +982,8 @@ bool iObject::connectImpl(const _iConnection& conn)
     return true;
 }
 
-bool iObject::disconnectHelper(_iConnectionList* connectionList, const _iConnection &conn)
+// Whether the receiver's mutex is held depends on the address order iOrderedMutexLocker::relock() sees.
+IX_NO_THREAD_SAFETY_ANALYSIS bool iObject::disconnectHelper(_iConnectionList* connectionList, const _iConnection &conn)
 {
     _iObjectConnectionList* connectionLists = m_connectionLists.load();
     if (IX_NULLPTR == connectionList)
@@ -1035,6 +1040,9 @@ bool iObject::disconnectImpl(const _iConnection& conn)
     if (IX_NULLPTR == connectionLists)
         return false;
 
+    // Reclaim like emitImpl(): releaseConnectionData() drops this reference and frees orphans no emit can reach.
+    ++connectionLists->ref;
+
     bool success = false;
     if (IX_NULLPTR == conn._signal) {
         // relock() may release the sender lock while a concurrent connect publishes a new table.
@@ -1059,13 +1067,8 @@ bool iObject::disconnectImpl(const _iConnection& conn)
             success = true;
     }
 
-    _iConnection* orphaned = IX_NULLPTR;
-    if ((IX_NULLPTR != connectionLists->orphaned.load()) && (1 == connectionLists->ref)) {
-        orphaned = takeOrphaned(connectionLists);
-    }
-
     locker.unlock();
-    deleteOrphaned(orphaned);
+    releaseConnectionData(connectionLists);
 
     return success;
 }

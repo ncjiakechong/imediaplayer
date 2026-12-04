@@ -80,6 +80,17 @@ class IX_CORE_EXPORT iLogger {
     static iLogTarget setDefaultTarget(const iLogTarget& target);
     static void setThreshold(const char* patterns, bool reset);
 
+    /// Lets each tag log at most burst lines per intervalMs; either value <= 0 turns the limit off.
+    /// Warnings and errors always go out. Once lines below a warning have opened a budget for
+    /// their tag, warnings and errors count toward it too, so a tag that spends it on them has its
+    /// notice, info, debug and verbose lines dropped. A process whose filter lets nothing below a
+    /// warning through, such as a release build, opens no budget, so the limit never counts its
+    /// warnings and errors. Dropped lines are never formatted. The next line of that tag that goes
+    /// out, or else any later line of a tag with a budget, is preceded by a warning telling how many
+    /// were dropped. Counting starts afresh under a new limit. Defaults to 50 lines per 5000 ms.
+    /// A tag has at most 15 bytes; the limit tells longer tags apart by their first 15 only.
+    static void setRateLimit(int intervalMs, int burst);
+
     static void asprintf(const char* tag, iLogLevel level, const char* file, const char* function, int line,
                          const char *format, ...) IX_GCC_PRINTF_ATTR(6, 7);
     static void binaryData(const char* tag, iLogLevel level, const char* file, const char* function, int line,

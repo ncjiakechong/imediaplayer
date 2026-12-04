@@ -858,7 +858,8 @@ iMemImport::Access::~Access()
     unlock();
 }
 
-void iMemImport::Access::relock()
+// The lock depth bookkeeping is invisible to the lock analysis, as is collectRetired()'s tryLock().
+IX_NO_THREAD_SAFETY_ANALYSIS void iMemImport::Access::relock()
 {
     IX_ASSERT(!m_locked);
     m_import->m_mutex.lock();
@@ -866,7 +867,7 @@ void iMemImport::Access::relock()
     m_locked = true;
 }
 
-void iMemImport::Access::unlock()
+IX_NO_THREAD_SAFETY_ANALYSIS void iMemImport::Access::unlock()
 {
     if (!m_locked)
         return;
@@ -888,7 +889,7 @@ void iMemImport::retire(iMemBlock* block)
     --m_releaseUsers;
 }
 
-void iMemImport::collectRetired()
+IX_NO_THREAD_SAFETY_ANALYSIS void iMemImport::collectRetired()
 {
     while (m_retired.load()) {
         if (m_mutex.tryLock() < 0)
@@ -1099,7 +1100,8 @@ iMemBlock* iMemImport::get(MemType type, uint blockId, uint shmId, int memfd_fd,
             return IX_NULLPTR;
         }
 
-        seg = segmentAttach(type, shmId, memfd_fd, writable);
+        // The caller's descriptor belongs to a memfd pool; POSIX segments are opened by name.
+        seg = segmentAttach(type, shmId, (MEMTYPE_SHARED_MEMFD == type) ? memfd_fd : -1, writable);
         if (IX_NULLPTR == seg)
             return IX_NULLPTR;
     } else {
@@ -1232,10 +1234,11 @@ void iMemExport::revokeBlocks(iMemImport* imp)
 iMemBlock* iMemExport::sharedCopy(iMemPool* pool, iMemBlock* block) const
 {
     IX_ASSERT(pool && block);
-    if ((iMemBlock::MEMBLOCK_IMPORTED == block->m_type)
+    // A block of another pool, such as data imported on a different connection, is copied like any other memory.
+    if (((iMemBlock::MEMBLOCK_IMPORTED == block->m_type)
         || (iMemBlock::MEMBLOCK_POOL == block->m_type)
-        || (iMemBlock::MEMBLOCK_POOL_EXTERNAL == block->m_type)) {
-        IX_ASSERT(block->m_pool == pool);
+        || (iMemBlock::MEMBLOCK_POOL_EXTERNAL == block->m_type))
+        && (block->m_pool == pool)) {
         block->ref();
         return block;
     }

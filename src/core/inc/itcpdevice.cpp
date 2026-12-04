@@ -176,7 +176,7 @@ public:
         }
 
         if (hasError) {
-            ilog_warn("[", tcp->peerAddress(), "] Socket error occurred fd:", m_pollFd.fd, " events:", m_pollFd.revents, " error: ", hasError);
+            ilog_debug("[", tcp->peerAddress(), "] Socket error occurred fd:", m_pollFd.fd, " events:", m_pollFd.revents, " error: ", hasError);
             IEMIT tcp->errorOccurred(INC_ERROR_CHANNEL);
             return false;
         }
@@ -267,13 +267,14 @@ int iTcpDevice::connectToHost(const iString& host, xuint16 port)
     m_peerPort = port;
 
     // Connect using resolved address
-    ilog_info("[] Connection in progress to ", host, ":", port);
+    ilog_debug("[] Connection in progress to ", host, ":", port);
     int result = ::connect(m_sockfd, addrResult->ai_addr, addrResult->ai_addrlen);
+    const int error = (result < 0) ? errno : 0;
     ::freeaddrinfo(addrResult);
 
-    if (result < 0 && (errno != EINPROGRESS)) {
+    if (result < 0 && (error != EINPROGRESS)) {
         close();
-        ilog_error("[] Connect failed: ", errno, " to ", host);
+        ilog_error("[] Connect failed: ", error, " to ", host);
         return INC_ERROR_CONNECTION_FAILED;
     }
 
@@ -286,7 +287,7 @@ int iTcpDevice::connectToHost(const iString& host, xuint16 port)
     }
 
     // Only emit connected() if already connected (immediate connection)
-    ilog_info("[", peerAddress(), "] Connected immediately to ", host, ":", port);
+    ilog_debug("[", peerAddress(), "] Connected immediately to ", host, ":", port);
     // Open the device using base class (sets m_openMode for isOpen())
     iIODevice::open(iIODevice::ReadWrite | iIODevice::Unbuffered);
     configEventAbility(true, false);
@@ -412,9 +413,21 @@ void iTcpDevice::acceptConnection()
 
     int clientFd = ::accept(m_sockfd, (struct sockaddr*)&clientAddr, &addrLen);
     if (clientFd < 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            ilog_error("[] Accept failed:", errno);
+        const int error = errno;
+        switch (classifySocketError(error)) {
+        case FAILURE_RETRY:
+            break;
+        case FAILURE_TRANSIENT:
+            ilog_debug("[] Accept dropped a failed connection:", error);
+            break;
+        case FAILURE_RESOURCE:
+            ilog_debug("[] Accept out of resources:", error);
+            IEMIT errorOccurred(INC_ERROR_RESOURCE_UNAVAILABLE);
+            break;
+        default:
+            ilog_error("[] Accept failed:", error);
             IEMIT errorOccurred(INC_ERROR_CONNECTION_FAILED);
+            break;
         }
         return;
     }
@@ -433,6 +446,7 @@ void iTcpDevice::acceptConnection()
 
     // Extract peer info
     addrToString(clientAddr, clientDevice->m_peerAddr, clientDevice->m_peerPort);
+    clientDevice->setPeerIdentity(clientAddr);
 
     // Update local info
     clientDevice->updateLocalInfo();
@@ -453,7 +467,7 @@ void iTcpDevice::acceptConnection()
     // Accepted connections are already established, monitor read events only
     clientDevice->configEventAbility(true, false);
 
-    ilog_info("[] Accepted connection from ", clientDevice->m_peerAddr, ":", clientDevice->m_peerPort);
+    ilog_debug("[] Accepted connection from ", clientDevice->m_peerAddr, ":", clientDevice->m_peerPort);
     IEMIT newConnection(clientDevice);
 }
 
@@ -490,20 +504,27 @@ ssize_t iTcpDevice::readImpl(char* data, xint64 maxlen)
 
     if (bytesRead == 0) {
         if (m_eventSource) m_eventSource->detach();
-        ilog_info("[", peerAddress(), "] Connection closed by peer");
+        ilog_debug("[", peerAddress(), "] Connection closed by peer");
         IEMIT errorOccurred(INC_ERROR_DISCONNECTED);
         return -1;
     }
 
     // bytesRead < 0 and error occur
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    const int error = errno;
+    if (error == EAGAIN || error == EWOULDBLOCK) {
         return 0; // Indicate retry
     }
 
     if (m_eventSource) m_eventSource->detach();
-    ilog_error("[", peerAddress(), "] Read failed:", errno);
+    ilog_debug("[", peerAddress(), "] Read failed:", error);
     IEMIT errorOccurred(INC_ERROR_DISCONNECTED);
     return -1;
+}
+
+void iTcpDevice::shutdownWrite()
+{
+    if (m_sockfd >= 0)
+        ::shutdown(m_sockfd, SHUT_WR);
 }
 
 void iTcpDevice::close()
@@ -757,7 +778,7 @@ void iTcpDevice::handleConnectionComplete()
     // Protocol layer will adjust this after sending queued messages
     configEventAbility(true, false);
 
-    ilog_info("[] Connected to ", m_peerAddr, ":", m_peerPort);
+    ilog_debug("[] Connected to ", m_peerAddr, ":", m_peerPort);
     IEMIT connected();
 }
 
@@ -807,14 +828,15 @@ xint64 iTcpDevice::writeMessage(const iINCMessage& msg, xint64 offset)
     }
 
     // bytesWritten < 0 and error occur
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    const int error = errno;
+    if (error == EAGAIN || error == EWOULDBLOCK) {
         return 0;  // Would block
     }
 
     if (m_eventSource) {
         m_eventSource->detach();
     }
-    ilog_error("[", peerAddress(), "] Write failed:", errno);
+    ilog_debug("[", peerAddress(), "] Write failed:", error);
     IEMIT errorOccurred(INC_ERROR_DISCONNECTED);
     return -1;
 }
@@ -875,16 +897,17 @@ void iTcpDevice::processRx()
         xint32 payloadLength = msg.parseHeader(
             iByteArrayView(bufData + consumed, sizeof(iINCMessageHeader)));
 
+        // The owner reports the error: a server counts it against the peer, a client gives up the attempt
         if (payloadLength < 0) {
             m_recvBuffer.clear();
-            ilog_error("[", peerAddress(), "] Invalid message header");
+            ilog_debug("[", peerAddress(), "] Invalid message header");
             IEMIT errorOccurred(INC_ERROR_PROTOCOL_ERROR);
             return;
         }
 
         if (payloadLength > iINCMessageHeader::MAX_MESSAGE_SIZE) {
             m_recvBuffer.clear();
-            ilog_error("[", peerAddress(), "] Message too large: ", payloadLength);
+            ilog_debug("[", peerAddress(), "] Message too large: ", payloadLength);
             IEMIT errorOccurred(INC_ERROR_MESSAGE_TOO_LARGE);
             return;
         }

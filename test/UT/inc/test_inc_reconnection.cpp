@@ -148,6 +148,8 @@ TEST_F(INCReconnectionTest, ContextReconnection)
     iINCContextConfig ctxConfig;
     ctxConfig.setAutoReconnect(true);
     ctxConfig.setReconnectIntervalMs(500);
+    // Bound the backoff so the restarted server is found again quickly
+    ctxConfig.setMaxReconnectIntervalMs(1000);
     ctxConfig.setMaxReconnectAttempts(20);
     context->setConfig(ctxConfig);
 
@@ -209,6 +211,8 @@ TEST_F(INCReconnectionTest, StreamReconnection)
     iINCContextConfig ctxConfig;
     ctxConfig.setAutoReconnect(true);
     ctxConfig.setReconnectIntervalMs(500);
+    // Bound the backoff so the restarted server is found again quickly
+    ctxConfig.setMaxReconnectIntervalMs(1000);
     ctxConfig.setMaxReconnectAttempts(20);
     context->setConfig(ctxConfig);
 

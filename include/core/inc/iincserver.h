@@ -33,6 +33,7 @@ namespace iShell {
 class iINCEngine;
 class iINCDevice;
 class iINCServer;
+class iINCSupervisor;
 
 class IX_CORE_EXPORT _iINCPStream : public iINCChannel
 {
@@ -58,10 +59,33 @@ private:
 /// @details Subclass should override handleMethod() to implement service logic.
 ///          Owns its own iINCEngine instance.
 ///
+/// @par Threading
+/// - listenOn(), close() and setConfig() belong to the thread that owns the server, and all
+///   signals are delivered there.
+/// - The handle*() and onConnection*() overrides run on the IO thread, which is the owner
+///   thread when the IO thread is disabled; connection() is only available there.
+/// - sendMethodReply(), sendBinaryReply(), sendBinaryData(), broadcastEvent(), acquireBuffer()
+///   and dumpMetrics() may be called from any thread while the server is listening; close()
+///   must not run concurrently with them.
+///
+/// @par Connection Lifecycle
+/// An accepted connection is pending until its handshake completes within
+/// iINCServerConfig::handshakeTimeoutMs(), then established. Pending and established
+/// connections have separate limits, and stream and datagram connections are counted apart.
+/// Established connections that stay quiet are pinged (iINCServerConfig::clientTimeoutMs()).
+/// A connection refused at its handshake, or closed because its handshake took too long, it
+/// stopped answering or it broke the protocol, is told why with an INC_MSG_BYEBYE first (see
+/// iINCConnection::byebye()). One refused right at accept, or one that stopped reading, is
+/// closed without a BYEBYE. A client that says BYEBYE itself is closed at once, also during its
+/// handshake, so a datagram client frees its slot without waiting for clientTimeoutMs().
+/// clientConnected() fires at accept, clientReady() once the handshake was admitted; allocate
+/// per-client resources at clientReady().
+///
 /// @par Performance Features:
 /// - **Asynchronous**: Non-blocking event-driven architecture
 /// - **Shared Memory**: iINCStream for efficient large data transfer
-/// - **Lock-Free**: Lock-free protocol queues for multi-client concurrency
+/// - **Lock-Free**: No locks; connection state belongs to the IO thread, and calls from other
+///   threads reach it as queued work
 class IX_CORE_EXPORT iINCServer : public iObject
 {
     IX_OBJECT(iINCServer)
@@ -88,21 +112,25 @@ public:
 
     /// Set server configuration
     /// @param config Configuration object
-    /// @note Must be called before listen() to take effect
-    void setConfig(const iINCServerConfig& config) { m_config = config; }
+    /// @note Ignored while listening, since the IO thread reads it; call before listenOn()
+    void setConfig(const iINCServerConfig& config);
 
-    /// Get connection by ID
+    /// Get connection by ID; IO thread only
     /// @param connId Connection identifier
-    /// @return Connection object, or nullptr if not found
+    /// @return Connection object, or nullptr if not found or called from another thread
     iINCConnection* connection(xuint32 connId) const;
 
     /// Format aggregated metrics from all connection protocols
     /// @param perConnection If true, also include per-connection breakdown
+    /// @note Off the IO thread this blocks until the IO thread has collected the metrics
     iString dumpMetrics(bool perConnection = false) const;
 
 // signals:
-    /// Emitted when new client connects
+    /// Emitted when a client connection is accepted, before its handshake
     void clientConnected(iINCConnection* conn);
+
+    /// Emitted when a client completed its handshake and was admitted
+    void clientReady(iINCConnection* conn);
 
     /// Emitted when client disconnects
     void clientDisconnected(iINCConnection* conn);
@@ -130,6 +158,10 @@ protected:
     ///       1. Store seqNum and conn for later
     ///       2. Return empty iByteArray immediately
     ///       3. When done, call sendMethodReply(conn, seqNum, result)
+    /// @note Answer every call exactly once: calls still waiting for sendMethodReply() count
+    ///       against iINCServerConfig::maxPendingCallsPerConnection() for up to
+    ///       iINCServerConfig::clientTimeoutMs(), and a call that repeats the sequence of one of
+    ///       them is not handed over again
     virtual void handleMethod(iINCConnection* conn, xuint32 seqNum, const iString& method, xuint16 version, const iByteArray& args) = 0;
     void sendMethodReply(iINCConnection* conn, xuint32 seqNum, xint32 errorCode, const iByteArray& result);
 
@@ -138,7 +170,8 @@ protected:
     /// @param channelId Channel identifier
     /// @param seqNum Sequence number from the message
     /// @param broadcast True for fire-and-forget data; do not reply
-    /// @param data Binary data payload
+    /// @param data Binary data payload; it may reference the client's shared memory, which it keeps
+    ///        from returning to the client's pool while held, and it is not NUL-terminated
     /// @note For async processing:
     ///       1. Store seqNum and conn for later
     ///       2. When done, call sendBinaryReply(conn, channelId, seqNum, broadcast, written)
@@ -150,6 +183,18 @@ protected:
     /// @note Override in iINCRouter to intercept and forward messages
     virtual void onConnectionMessageReceived(iINCConnection* conn, const iINCMessage& msg);
     virtual void onConnectionClosed(iINCConnection* conn);
+
+    /// Counts a connection whose handshake succeeded as established; call before acknowledging it
+    /// @return false if a connection limit refused it; the connection then says BYEBYE
+    bool admitEstablished(iINCConnection* conn);
+
+    /// Refuses a client's handshake with a BYEBYE of errorCode; any peer can provoke this, so it
+    /// is counted in dumpMetrics(), and the reason only logged, at a bounded rate
+    void refuseHandshake(iINCConnection* conn, xint32 errorCode, const iString& reason);
+
+    /// Ends a connection that broke the protocol with a BYEBYE of INC_ERROR_PROTOCOL_ERROR,
+    /// counted and logged like refuseHandshake()
+    void closeOnViolation(iINCConnection* conn, const iString& reason);
 
     /// Override this to handle subscription requests
     /// @param conn Client connection
@@ -163,19 +208,25 @@ protected:
     /// @param data Event payload
     void broadcastEvent(const iStringView& eventName, xuint16 version, const iByteArray& data);
 
-    /// Acquire a memory block from global pool
-    iMemBlock* acquireBuffer(xsizetype size);
+    /// Shared memory from the global pool for sendBinaryData(), or a null array when none is available
+    /// @note Fill it through data() before sending it: it holds the only reference until then, so
+    ///       data() writes the shared block in place. After sending, data() copies it first.
+    iByteArray acquireBuffer(xsizetype size);
 
     iThread* ioThread() const { return m_ioThread; }
     iINCEngine* engine() const { return m_engine; }
 
 private:
     void handleCustomer(xintptr action);
-    void handleListenDeviceDisconnected();
-    void handleListenDeviceError(int errorCode);
+    iString collectMetrics(bool perConnection) const;
+    void handleListenersLost(xuint32 session, xint32 errorCode);
+    void expireHandshake(xuint32 connId);
+    void checkLiveness();
     void handleNewConnection(iINCDevice* clientDevice);
     void onClientDisconnected(iINCConnection* conn);
     void notifyClientDisconnected(iSharedPtr<iObject> connection);
+    void dispatchConnectionMessage(iINCConnection* conn, const iINCMessage& msg);
+    void replyMethod(iINCConnection* conn, xuint32 seqNum, xint32 errorCode, const iByteArray& result);
     void handleHandshake(iINCConnection* conn, const iINCMessage& msg);
     void handleMethodCall(iINCConnection* conn, const iINCMessage& msg);
     void handleStreamOpen(iINCConnection* conn, const iINCMessage& msg);
@@ -186,9 +237,11 @@ private:
     void onConnectionErrorOccurred(iINCConnection* conn, xint32 errorCode);
 
     bool            m_listening;
+    xuint32         m_listenSession;    ///< Counts listenOn() calls, so stale notices of a closed session are ignored
     iINCServerConfig m_config;          ///< Server configuration
     iINCEngine*     m_engine;           ///< Owned engine instance
     iThread*        m_ioThread;         ///< Thread for handling I/O operations
+    iINCSupervisor* m_supervisor;       ///< Admission and liveness of this listening session; lives on the IO thread
     iAtomicCounter<xuint32> m_nextChannelId;    ///< Global channel ID generator (server-wide unique, thread-safe atomic)
     std::vector<iINCDevice*> m_listenDevices;  ///< Listening sockets in ioThread
 

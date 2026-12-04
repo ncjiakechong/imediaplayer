@@ -36,7 +36,7 @@ public:
     iConditionImpl() {}
     ~iConditionImpl() {}
 
-    int wait(iMutex& mutex)
+    int wait(iMutex& mutex) IX_REQUIRES(mutex)
     {
         std::unique_lock<std::mutex> lk(_mutex);
         mutex.unlock();
@@ -47,7 +47,7 @@ public:
         return 0;
     }
 
-    int tryWait(iMutex& mutex, long milliseconds)
+    int tryWait(iMutex& mutex, long milliseconds) IX_REQUIRES(mutex)
     {
         std::cv_status retValue = std::cv_status::no_timeout;
 
@@ -116,7 +116,7 @@ public:
         pthread_cond_destroy(&_cond);
     }
 
-    int wait(iMutex& mutex)
+    int wait(iMutex& mutex) IX_REQUIRES(mutex)
     {
         pthread_mutex_lock(&_mutex);
         mutex.unlock();
@@ -127,7 +127,7 @@ public:
         return -retValue;
     }
 
-    int tryWait(iMutex& mutex, long milliseconds)
+    int tryWait(iMutex& mutex, long milliseconds) IX_REQUIRES(mutex)
     {
         int retValue = 0;
         pthread_mutex_lock(&_mutex);

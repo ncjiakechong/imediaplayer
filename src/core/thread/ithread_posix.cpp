@@ -161,8 +161,8 @@ iThreadImpl::~iThreadImpl()
 {
 }
 
-// Caller must lock the mutex
-void iThreadImpl::setPriority()
+// Caller must lock the mutex; the analysis cannot tell that m_thread is that caller.
+IX_NO_THREAD_SAFETY_ANALYSIS void iThreadImpl::setPriority()
 {
     int sched_policy;
     sched_param param;
@@ -263,7 +263,8 @@ static void* __internal_thread_func(void *userdata)
     return IX_NULLPTR;
 }
 
-bool iThreadImpl::start()
+// Caller must lock the mutex; the analysis cannot tell that m_thread is that caller.
+IX_NO_THREAD_SAFETY_ANALYSIS bool iThreadImpl::start()
 {
     pthread_attr_t attr;
     pthread_attr_init(&attr);

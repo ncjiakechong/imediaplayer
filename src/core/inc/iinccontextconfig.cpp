@@ -31,6 +31,7 @@ iINCContextConfig::iINCContextConfig()
     , m_encryptionMethod(NoEncryption)
     , m_autoReconnect(true)
     , m_reconnectIntervalMs(500)
+    , m_maxReconnectIntervalMs(30000)
     , m_maxReconnectAttempts(5)
     , m_connectTimeoutMs(3000)
     , m_protocolTimeoutMs(500)
@@ -58,6 +59,7 @@ iString iINCContextConfig::dump() const
     result += iString::asprintf("Disable Shared Memory: %s\n", m_disableSharedMemory ? "true" : "false");
     result += iString::asprintf("Shared Memory Size: %d bytes\n", m_sharedMemorySize);
     result += iString::asprintf("Auto Reconnect: %s\n", m_autoReconnect ? "true" : "false");
+    result += iString::asprintf("Reconnect Backoff: %d-%d ms, %d attempts\n", m_reconnectIntervalMs, m_maxReconnectIntervalMs, m_maxReconnectAttempts);
     result += iString::asprintf("Connect Timeout: %d ms\n", m_connectTimeoutMs);
     result += iString::asprintf("Enable IO Thread: %s\n", m_enableIOThread ? "true" : "false");
 

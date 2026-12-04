@@ -124,8 +124,8 @@ public: // slot
     void setMedia(const iUrl&media, iIODevice *stream = IX_NULLPTR);
 
 public: // signal
-    void mediaChanged(const iUrl &media);
-    void currentMediaChanged(const iUrl &media);
+    void mediaChanged(iUrl media);
+    void currentMediaChanged(iUrl media);
 
     void stateChanged(State newState);
     void mediaStatusChanged(MediaStatus status);
@@ -152,7 +152,7 @@ public:
 protected:
     void stateChangedNotify(iMediaPlayer::State state);
     void mediaStatusChangedNotify(iMediaPlayer::MediaStatus status);
-    void errorNotify(int error, const iString &errorString);
+    void errorNotify(int error, iString errorString);
     void updateMediaNotify(const iString&);
 
 private:

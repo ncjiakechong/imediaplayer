@@ -19,6 +19,7 @@ namespace iShell {
 /*
   Locks 2 mutexes in a defined order, avoiding a recursive lock if
   we're trying to lock the same mutex twice.
+  Which mutexes it holds depends on runtime pointers, so it opts out of the lock analysis.
 */
 class iOrderedMutexLocker
 {
@@ -32,7 +33,7 @@ public:
     ~iOrderedMutexLocker()
     { unlock(); }
 
-    void relock()
+    IX_NO_THREAD_SAFETY_ANALYSIS void relock()
     {
         if (!locked) {
             if (mtx1) mtx1->lock();
@@ -41,7 +42,7 @@ public:
         }
     }
 
-    void unlock()
+    IX_NO_THREAD_SAFETY_ANALYSIS void unlock()
     {
         if (locked) {
             if (mtx2) mtx2->unlock();
@@ -50,7 +51,7 @@ public:
         }
     }
 
-    static bool relock(iMutex *mtx1, iMutex *mtx2)
+    IX_NO_THREAD_SAFETY_ANALYSIS static bool relock(iMutex *mtx1, iMutex *mtx2)
     {
         // mtx1 is already locked, mtx2 not... do we need to unlock and relock?
         if (mtx1 == mtx2)

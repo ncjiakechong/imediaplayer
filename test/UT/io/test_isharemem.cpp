@@ -216,10 +216,10 @@ TEST_F(ShareMemTest, SizeAlignment) {
     delete shm;
 }
 
-TEST_F(ShareMemTest, ZeroSizeNotAllowed) {
-    // This might crash or assert, so we comment it out
-    // iShareMem* shm = iShareMem::create(MEMTYPE_PRIVATE, 0, 0600);
-    // EXPECT_EQ(shm, nullptr);
+TEST_F(ShareMemTest, InvalidSizeIsRejected) {
+    // Sizes can come from configuration or a peer, so they are rejected instead of asserted
+    EXPECT_EQ(iShareMem::create("ix_test", MEMTYPE_PRIVATE, 0, 0600), nullptr);
+    EXPECT_EQ(iShareMem::create("ix_test", MEMTYPE_SHARED_POSIX, (size_t(1) << 30) + 4096, 0600), nullptr);
 }
 
 // === Accessor Tests ===

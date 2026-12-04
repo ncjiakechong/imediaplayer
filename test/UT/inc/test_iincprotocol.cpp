@@ -20,11 +20,13 @@
 #include <core/kernel/icoreapplication.h>
 #include <core/kernel/ievent.h>
 #include <chrono>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <core/io/imemblock.h>
+#include <core/io/ilog.h>
 #include <core/utils/iarraydata.h>
 #include <core/kernel/ieventdispatcher.h>
 #include <core/kernel/ieventloop.h>
@@ -82,6 +84,13 @@ public:
             }
         }
 
+        if (writeBudget >= 0) {
+            const xint64 len = std::min((xint64)data.size(), writeBudget);
+            writeBudget -= len;
+            lastWrittenData.append(data.left(len));
+            return len;
+        }
+
         if (maxWriteSize > 0) {
             xint64 len = std::min((xint64)data.size(), maxWriteSize);
             lastWrittenData.append(data.left(len));
@@ -94,7 +103,7 @@ public:
     // iINCDevice implementation
     bool startEventMonitoring(iEventDispatcher* dispatcher) override { return true; }
     void configEventAbility(bool read, bool write) override {
-        if (write && maxWriteSize > 0) {
+        if (write && (maxWriteSize > 0 || writeBudget >= 0)) {
             // If we are asked to monitor write, it means protocol wants to write more.
             // We can simulate readyWrite later or immediately if we want.
             // For now, let's just track it.
@@ -106,6 +115,7 @@ public:
     iByteArray lastWrittenData;
     iByteArray readBuffer;
     xint64 maxWriteSize = -1; // -1 means unlimited
+    xint64 writeBudget = -1;  // Bytes the peer still takes in total; -1 means unlimited
     int failOnWriteCount = 0; // 0 means disabled. If > 0, fail when it reaches 1.
     bool writeEnabled = false;
     bool simulateWriteError = false;
@@ -400,6 +410,32 @@ TEST_F(OperationRegression, OneWayEventsDoNotAccumulateOperations)
     EXPECT_EQ(before, protocol->metrics().snapshot().operationsCreated);
 }
 
+TEST_F(OperationRegression, ForwardedRequestsDoNotAccumulateOperations)
+{
+    const xuint64 before = protocol->metrics().snapshot().operationsCreated;
+    for (int index = 0; index < 1000; ++index) {
+        iINCMessage request(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+        protocol->forwardMessage(request);
+    }
+    EXPECT_EQ(before, protocol->metrics().snapshot().operationsCreated);
+}
+
+TEST_F(OperationRegression, RequestRepeatingASequenceInFlightFails)
+{
+    iINCMessage request(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> waiting = protocol->sendMessage(request);
+    iSharedDataPointer<iINCOperation> repeated = protocol->sendMessage(request);
+    ASSERT_TRUE(waiting);
+    ASSERT_TRUE(repeated);
+    EXPECT_EQ(iINCOperation::STATE_FAILED, repeated->getState());
+    EXPECT_EQ(INC_ERROR_SEQUENCE_ERROR, repeated->errorCode());
+
+    // The reply still settles the operation that was in flight
+    iINCMessage reply(INC_MSG_METHOD_REPLY, 1, request.sequenceNumber());
+    device->messageReceived(reply);
+    EXPECT_EQ(iINCOperation::STATE_DONE, waiting->getState());
+}
+
 TEST_F(OperationRegression, CallbackRegistrationAfterReplyIsDelivered)
 {
     int calls = 0;
@@ -594,6 +630,7 @@ class FrameTestServer : public iINCServer
 {
 public:
     using iINCServer::acquireBuffer;
+    using iINCServer::broadcastEvent;
     using iINCServer::sendBinaryData;
     FrameTestServer() : iINCServer(iString("FrameTest")), accepted(nullptr), closed(0), notified(0), destroyed(0), notifiedId(0) {
         connect(this, &iINCServer::clientConnected, this, &FrameTestServer::onConnected);
@@ -611,11 +648,14 @@ public:
     xuint32 notifiedId;
     xint32 binaryResult = -1;
     int shutdownWriter = -1;
+    iByteArray received;
 protected:
     void onConnectionClosed(iINCConnection*) override { ++closed; }
     void handleMethod(iINCConnection*, xuint32, const iString&, xuint16, const iByteArray&) override {}
     void handleBinaryData(iINCConnection* connection, xuint32 channel, xuint32 sequence,
-                          bool broadcast, xint64, const iByteArray&) override {
+                          bool broadcast, xint64, const iByteArray& data) override {
+        // A copy, so the test does not keep the client's shared block from its pool
+        received = iByteArray(data.constData(), data.size());
         if (shutdownWriter >= 0) ::shutdown(shutdownWriter, SHUT_WR);
         sendBinaryReply(connection, channel, sequence, broadcast, binaryResult);
     }
@@ -639,11 +679,55 @@ TEST(SharedMemoryRegression, ServerRecoversFromGlobalPoolCreationFailure)
     const int restored = ::setrlimit(RLIMIT_NOFILE, &original);
     ASSERT_EQ(0, restored);
     EXPECT_NE(INC_OK, result);
-    EXPECT_EQ(nullptr, server.acquireBuffer(16));
+    EXPECT_TRUE(server.acquireBuffer(16).isNull());
     config.setDisableSharedMemory(true);
     server.setConfig(config);
     ASSERT_EQ(INC_OK, server.listenOn(url));
     server.close();
+}
+
+TEST(SharedMemoryRegression, GlobalPoolFollowsListeningSession)
+{
+    FrameTestServer server;
+    iINCServerConfig config;
+    config.setEnableIOThread(false);
+    config.setDisableSharedMemory(false);
+    config.setSharedMemoryType(MEMTYPE_SHARED_POSIX);
+    server.setConfig(config);
+    const iString url = iString::asprintf("unix:///tmp/ix-pool-session-%d.sock", static_cast<int>(getpid()));
+    ASSERT_EQ(INC_OK, server.listenOn(url));
+    iByteArray held = server.acquireBuffer(16);
+    ASSERT_FALSE(held.isNull());
+    std::memset(held.data(), 'x', 16);
+    server.close();
+
+    // A buffer handed out earlier keeps its pool alive; the server itself no longer offers one.
+    EXPECT_TRUE(server.acquireBuffer(16).isNull());
+    EXPECT_EQ(iByteArray(16, 'x'), held);
+
+    config.setDisableSharedMemory(true);
+    server.setConfig(config);
+    ASSERT_EQ(INC_OK, server.listenOn(url));
+    EXPECT_TRUE(server.acquireBuffer(16).isNull());
+    server.close();
+    iCoreApplication::dispatchPostedEvents(nullptr, iEvent::DeferredDelete);
+}
+
+TEST(SharedMemoryRegression, AcquiredBufferIsTerminatedOnAReusedSlot)
+{
+    iSharedDataPointer<iMemPool> pool(iMemPool::create(
+        "terminated-buffer", "terminated-buffer", MEMTYPE_PRIVATE, 128 * 1024, false));
+    ASSERT_TRUE(pool);
+    // Fill a slot past the size asked for next, then hand it back for reuse
+    {
+        iByteArray used = iINCProtocol::acquireBuffer(pool.data(), 64);
+        ASSERT_FALSE(used.isNull());
+        std::memset(used.data(), 'x', 64);
+    }
+
+    const iByteArray buffer = iINCProtocol::acquireBuffer(pool.data(), 16);
+    ASSERT_FALSE(buffer.isNull());
+    EXPECT_EQ('\0', buffer.constData()[16]);
 }
 
 class ConnectionRegression : public ::testing::Test {
@@ -679,18 +763,18 @@ protected:
         iCoreApplication::dispatchPostedEvents(nullptr, iEvent::DeferredDelete);
         ::unlink(socketName.constData());
     }
-    void sendFrame(const iINCMessage& message) {
+    void sendFrame(const iINCMessage& message, int fd = -1) {
         const iINCMessageHeader header = message.header();
         iByteArray wire(reinterpret_cast<const char*>(&header), sizeof(header));
         wire.append(message.payload().data());
-        ASSERT_EQ(wire.size(), ::send(descriptor, wire.constData(), wire.size(), 0));
+        ASSERT_EQ(wire.size(), ::send(fd < 0 ? descriptor : fd, wire.constData(), wire.size(), 0));
     }
-    iByteArray receiveFrame() {
+    iByteArray receiveFrame(int fd = -1) {
         char buffer[1024];
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (std::chrono::steady_clock::now() < deadline) {
             iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
-            const ssize_t size = ::recv(descriptor, buffer, sizeof(buffer), MSG_DONTWAIT);
+            const ssize_t size = ::recv(fd < 0 ? descriptor : fd, buffer, sizeof(buffer), MSG_DONTWAIT);
             if (size > 0) return iByteArray(buffer, size);
         }
         return iByteArray();
@@ -910,6 +994,107 @@ TEST_F(RouterBinaryRegression, DownstreamAckFailureCanDestroyBridge)
     EXPECT_TRUE(disconnected);
 }
 
+TEST_F(RouterBinaryRegression, HandshakeAckWriteFailureRemovesBridge)
+{
+    const auto routerSideSockets = [this]() {
+        std::vector<int> sockets;
+        for (int candidate = 0; candidate < 1024; ++candidate) {
+            sockaddr_un local = {};
+            sockaddr_un peer = {};
+            socklen_t localSize = sizeof(local);
+            socklen_t peerSize = sizeof(peer);
+            if (::getsockname(candidate, reinterpret_cast<sockaddr*>(&local), &localSize) == 0
+                && local.sun_family == AF_UNIX
+                && std::strcmp(local.sun_path, routerPath.constData()) == 0
+                && ::getpeername(candidate, reinterpret_cast<sockaddr*>(&peer), &peerSize) == 0)
+                sockets.push_back(candidate);
+        }
+        return sockets;
+    };
+    const std::vector<int> existing = routerSideSockets();
+    iObject scope;
+    int broken = -1;
+    // The router dials upstream only after taking the new client's handshake, so breaking that
+    // client's router-side writer here makes forwarding the upstream ACK fail.
+    iObject::connect(&server, &iINCServer::clientConnected, &scope, [&](iINCConnection*) {
+        for (int fd : routerSideSockets()) {
+            if (broken < 0 && std::find(existing.begin(), existing.end(), fd) == existing.end()) {
+                broken = fd;
+                ::shutdown(fd, SHUT_WR);
+            }
+        }
+    });
+    bool disconnected = false;
+    iObject::connect(router.get(), &iINCServer::clientDisconnected, &scope,
+                     [&disconnected](iINCConnection*) { disconnected = true; });
+
+    const int late = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_GE(late, 0);
+    sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    std::strncpy(address.sun_path, routerPath.constData(), sizeof(address.sun_path) - 1);
+    ASSERT_EQ(0, ::connect(late, reinterpret_cast<sockaddr*>(&address), sizeof(address)));
+    iINCHandshake client(iINCHandshake::ROLE_CLIENT);
+    iINCHandshakeData data = client.localData();
+    data.protocolVersion = 1;
+    data.nodeName = "LateClient";
+    client.setLocalData(data);
+    iINCMessage handshake(INC_MSG_HANDSHAKE, 0, 1);
+    handshake.payload().setData(client.start());
+    sendFrame(handshake, late);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!disconnected && std::chrono::steady_clock::now() < deadline)
+        iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+    ::close(late);
+    EXPECT_GE(broken, 0);
+    EXPECT_TRUE(disconnected);
+}
+
+TEST_F(ConnectionRegression, BroadcastSkipsSubscriberClosedBySendFailure)
+{
+    const auto subscribe = [this](int fd) {
+        iINCHandshake handshake(iINCHandshake::ROLE_CLIENT);
+        iINCHandshakeData data = handshake.localData();
+        data.protocolVersion = 1;
+        data.nodeName = "Subscriber";
+        handshake.setLocalData(data);
+        iINCMessage hello(INC_MSG_HANDSHAKE, 0, 1);
+        hello.payload().setData(handshake.start());
+        sendFrame(hello, fd);
+        ASSERT_GE(receiveFrame(fd).size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+        iINCMessage request(INC_MSG_SUBSCRIBE, 0, 2);
+        request.payload().putString(iString("ix.broadcast"));
+        sendFrame(request, fd);
+        ASSERT_GE(receiveFrame(fd).size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+    };
+    subscribe(descriptor);
+    ASSERT_FALSE(HasFatalFailure());
+
+    iINCConnection* live = server.accepted;
+    const int dead = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_GE(dead, 0);
+    sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    std::strncpy(address.sun_path, socketName.constData(), sizeof(address.sun_path) - 1);
+    ASSERT_EQ(0, ::connect(dead, reinterpret_cast<sockaddr*>(&address), sizeof(address)));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (server.accepted == live && std::chrono::steady_clock::now() < deadline)
+        iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+    ASSERT_NE(live, server.accepted);
+    subscribe(dead);
+    ::close(dead);
+    ASSERT_FALSE(HasFatalFailure());
+
+    // Sending to the closed peer fails inside the broadcast and erases that connection.
+    server.broadcastEvent(iString("ix.broadcast"), 1, iByteArray("payload"));
+    EXPECT_EQ(1, server.closed.load());
+    const iByteArray wire = receiveFrame();
+    ASSERT_GE(wire.size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+    iINCMessage event(INC_MSG_INVALID, 0, 0);
+    ASSERT_GE(event.parseHeader(iByteArrayView(wire.constData(), sizeof(iINCMessageHeader))), 0);
+    EXPECT_EQ(INC_MSG_EVENT, event.type());
+}
+
 class ThreadedConnectionRegression : public ConnectionRegression {
 protected:
     bool threaded() const override { return true; }
@@ -972,6 +1157,104 @@ TEST_F(ThreadedConnectionRegression, NotificationPinsConnectionWhileOwnerLoopIsS
     iCoreApplication::dispatchPostedEvents(nullptr, 0);
     EXPECT_EQ(1, server.notified.load());
     EXPECT_EQ(connectionId, server.notifiedId);
+}
+
+TEST_F(ThreadedConnectionRegression, ConnectionsAreReadOnTheIOThread)
+{
+    EXPECT_EQ(nullptr, server.connection(server.accepted->connectionId()));
+    EXPECT_TRUE(server.dumpMetrics(true).contains(iLatin1StringView("connections=1")));
+}
+
+TEST_F(ConnectionRegression, MetricsFromAnotherThreadAreCollectedOnServerThread)
+{
+    std::atomic<bool> done(false);
+    iString metrics;
+    std::thread reader([&]() {
+        metrics = server.dumpMetrics(true);
+        done.store(true);
+    });
+    // Without an IO thread the connections belong to this thread, whose loop is not running yet.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(done.load());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!done.load() && std::chrono::steady_clock::now() < deadline)
+        iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+    reader.join();
+    EXPECT_TRUE(metrics.contains(iLatin1StringView("connections=1")));
+}
+
+TEST_F(ThreadedConnectionRegression, SendBinaryDataRacesChannelTeardown)
+{
+    iINCHandshake handshake(iINCHandshake::ROLE_CLIENT);
+    iINCHandshakeData data = handshake.localData();
+    data.protocolVersion = 1;
+    data.nodeName = "Racer";
+    handshake.setLocalData(data);
+    iINCMessage hello(INC_MSG_HANDSHAKE, 0, 1);
+    hello.payload().setData(handshake.start());
+    sendFrame(hello);
+    ASSERT_GE(receiveFrame().size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+    iINCMessage request(INC_MSG_STREAM_OPEN, 0, 2);
+    request.payload().putString(iString("RaceChannel"));
+    request.payload().putUint32(iINCChannel::MODE_READ);
+    request.payload().putBool(false);
+    sendFrame(request);
+    const iByteArray wire = receiveFrame();
+    ASSERT_GE(wire.size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+    iINCTagStruct result;
+    result.setData(wire.mid(sizeof(iINCMessageHeader)));
+    xuint32 channel = 0;
+    ASSERT_TRUE(result.getUint32(channel));
+
+    // The IO thread destroys the channel on disconnect while this thread is still sending on it.
+    iINCConnection* connection = server.accepted;
+    std::thread sender([&]() {
+        for (int round = 0; round < 20000; ++round)
+            server.sendBinaryData(connection, channel, 0, iByteArray("x"));
+    });
+    ::close(descriptor);
+    descriptor = -1;
+    sender.join();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (server.closed.load() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_EQ(1, server.closed.load());
+}
+
+TEST_F(ConnectionRegression, FramesOnlyGoToChannelsTheClientReads)
+{
+    iINCHandshake handshake(iINCHandshake::ROLE_CLIENT);
+    iINCHandshakeData data = handshake.localData();
+    data.protocolVersion = 1;
+    data.nodeName = "Writer";
+    handshake.setLocalData(data);
+    iINCMessage hello(INC_MSG_HANDSHAKE, 0, 1);
+    hello.payload().setData(handshake.start());
+    sendFrame(hello);
+    ASSERT_GE(receiveFrame().size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+    iINCMessage request(INC_MSG_STREAM_OPEN, 0, 2);
+    request.payload().putString(iString("WriteOnly"));
+    request.payload().putUint32(iINCChannel::MODE_WRITE);
+    request.payload().putBool(false);
+    sendFrame(request);
+    iByteArray wire = receiveFrame();
+    ASSERT_GE(wire.size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+    iINCTagStruct result;
+    result.setData(wire.mid(sizeof(iINCMessageHeader)));
+    xuint32 channel = 0;
+    ASSERT_TRUE(result.getUint32(channel));
+
+    // Neither a stream the client only writes to nor a stream that does not exist takes data
+    server.sendBinaryData(server.accepted, channel, 0, iByteArray("pushed"));
+    server.sendBinaryData(server.accepted, channel + 1000, 0, iByteArray("nowhere"));
+
+    // The pong is the first frame back, so nothing was queued ahead of it
+    sendFrame(iINCMessage(INC_MSG_PING, 0, 3));
+    wire = receiveFrame();
+    ASSERT_GE(wire.size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+    iINCMessage reply(INC_MSG_INVALID, 0, 0);
+    ASSERT_GE(reply.parseHeader(iByteArrayView(wire.constData(), sizeof(iINCMessageHeader))), 0);
+    EXPECT_EQ(INC_MSG_PONG, reply.type());
 }
 
 TEST_F(ConnectionRegression, UnknownChannelHandlesAckAndNoAckFrames)
@@ -1134,6 +1417,259 @@ TEST_F(SharedMemoryNegotiationRegression, ImmediateShmFramesAfterOpenAckAreDeliv
     client.close();
 }
 
+TEST_F(SharedMemoryNegotiationRegression, StreamWritesAcquiredBuffer)
+{
+    iINCContext client(iString("AcquireClient"));
+    iINCContextConfig config;
+    config.setEnableIOThread(false);
+    config.setSharedMemoryType(MEMTYPE_SHARED_POSIX);
+    config.setMaxReconnectAttempts(0);
+    client.setConfig(config);
+    ASSERT_EQ(INC_OK, client.connectTo(iString("unix://") + iString::fromUtf8(socketName)));
+    const auto connectDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (client.state() != iINCContext::STATE_CONNECTED && std::chrono::steady_clock::now() < connectDeadline)
+        iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+    ASSERT_EQ(iINCContext::STATE_CONNECTED, client.state());
+
+    iINCStream stream(iString("AcquireStream"), &client);
+    // The pool comes with the first stream's negotiation.
+    EXPECT_TRUE(stream.acquireBuffer(64).isNull());
+    ASSERT_TRUE(stream.attach(iINCStream::MODE_WRITE));
+    const auto attachDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (stream.state() != iINCStream::STATE_ATTACHED && std::chrono::steady_clock::now() < attachDeadline)
+        iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+    ASSERT_EQ(iINCStream::STATE_ATTACHED, stream.state());
+
+    iByteArray buffer = stream.acquireBuffer(64);
+    ASSERT_FALSE(buffer.isNull());
+    // The buffer is the block's only holder, so it is filled in place
+    const char* block = buffer.constData();
+    ASSERT_EQ(block, buffer.data());
+    std::memset(buffer.data(), 'z', 64);
+    server.binaryResult = 64;
+    iSharedDataPointer<iINCOperation> operation = stream.write(0, buffer);
+    ASSERT_TRUE(operation);
+    // The server reads the block now, so changing the buffer copies it instead
+    EXPECT_NE(block, buffer.data());
+    std::memset(buffer.data(), 'w', 64);
+    const auto writeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (operation->getState() == iINCOperation::STATE_RUNNING && std::chrono::steady_clock::now() < writeDeadline)
+        iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+    EXPECT_EQ(iINCOperation::STATE_DONE, operation->getState());
+    EXPECT_EQ(iByteArray(64, 'z'), server.received);
+    client.close();
+}
+
+// Counts warnings logged by iINCProtocol::enableMempool while alive; all output still reaches the previous target.
+struct MempoolWarningCapture {
+    MempoolWarningCapture() : count(0) {
+        iLogTarget target = {this, &threshold, &filter, &meta, &data};
+        previous = iLogger::setDefaultTarget(target);
+    }
+    ~MempoolWarningCapture() { iLogger::setDefaultTarget(previous); }
+    static MempoolWarningCapture* self(void* user) { return static_cast<MempoolWarningCapture*>(user); }
+    static void threshold(void* user, const char* patterns, bool reset) {
+        self(user)->previous.setThreshold(self(user)->previous.user_data, patterns, reset);
+    }
+    static bool filter(void* user, const char* tag, iLogLevel level) {
+        return (level <= ILOG_WARN) || self(user)->previous.filter(self(user)->previous.user_data, tag, level);
+    }
+    static void meta(void* user, const char* tag, iLogLevel level, const char* file, const char* function, int line, const char* msg, int size) {
+        MempoolWarningCapture* capture = self(user);
+        if ((level <= ILOG_WARN) && (0 == std::strcmp(function, "enableMempool")))
+            ++capture->count;
+        if (capture->previous.filter(capture->previous.user_data, tag, level))
+            capture->previous.metaCallback(capture->previous.user_data, tag, level, file, function, line, msg, size);
+    }
+    static void data(void* user, const char* tag, iLogLevel level, const char* file, const char* function, int line, const void* buffer, int size) {
+        MempoolWarningCapture* capture = self(user);
+        if (capture->previous.filter(capture->previous.user_data, tag, level))
+            capture->previous.dataCallback(capture->previous.user_data, tag, level, file, function, line, buffer, size);
+    }
+    iLogTarget previous;
+    int count;
+};
+
+TEST_F(SharedMemoryNegotiationRegression, LaterStreamOpenKeepsConnectionPool)
+{
+    iINCHandshake handshake(iINCHandshake::ROLE_CLIENT);
+    iINCHandshakeData data = handshake.localData();
+    data.protocolVersion = 1;
+    data.nodeName = "ShmClient";
+    handshake.setLocalData(data);
+    iINCMessage hello(INC_MSG_HANDSHAKE, 0, 1);
+    hello.payload().setData(handshake.start());
+    sendFrame(hello);
+    ASSERT_GE(receiveFrame().size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+
+    MempoolWarningCapture warnings;
+    for (xuint32 sequence = 2; sequence <= 3; ++sequence) {
+        iINCMessage request(INC_MSG_STREAM_OPEN, 0, sequence);
+        request.payload().putString(iString::asprintf("ShmChannel%u", sequence));
+        request.payload().putUint32(iINCChannel::MODE_READ);
+        request.payload().putBool(true);
+        request.payload().putUint16(MEMTYPE_SHARED_POSIX);
+        request.payload().putBytes(iByteArray("ix-shm-reuse"));
+        sendFrame(request);
+        const iByteArray wire = receiveFrame();
+        ASSERT_GE(wire.size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+        iINCTagStruct result;
+        result.setData(wire.mid(sizeof(iINCMessageHeader)));
+        xuint32 channel = 0;
+        bool negotiation = false;
+        xuint16 negotiated = 0;
+        ASSERT_TRUE(result.getUint32(channel));
+        ASSERT_TRUE(result.getBool(negotiation));
+        ASSERT_TRUE(negotiation);
+        ASSERT_TRUE(result.getUint16(negotiated));
+        EXPECT_EQ(static_cast<int>(MEMTYPE_SHARED_POSIX), static_cast<int>(negotiated));
+    }
+    EXPECT_EQ(0, warnings.count);
+}
+
+// Plays the server end of a unix socket frame by frame for a client that runs on this thread.
+class ScriptedServer {
+public:
+    ScriptedServer()
+        : m_path(iString::asprintf("/tmp/ix-scripted-server-%d.sock", static_cast<int>(getpid())).toUtf8())
+        , m_listener(-1)
+        , m_peer(-1)
+    {
+        ::unlink(m_path.constData());
+        sockaddr_un address = {};
+        address.sun_family = AF_UNIX;
+        std::strncpy(address.sun_path, m_path.constData(), sizeof(address.sun_path) - 1);
+        const int listener = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (listener >= 0 && 0 == ::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address))
+            && 0 == ::listen(listener, 1))
+            m_listener = listener;
+        else if (listener >= 0)
+            ::close(listener);
+    }
+
+    ~ScriptedServer()
+    {
+        if (m_peer >= 0) ::close(m_peer);
+        if (m_listener >= 0) ::close(m_listener);
+        ::unlink(m_path.constData());
+    }
+
+    bool isListening() const { return m_listener >= 0; }
+
+    /// Connects @a client with POSIX shared memory offered and completes its handshake.
+    bool connectClient(iINCContext& client)
+    {
+        iINCContextConfig config;
+        config.setEnableIOThread(false);
+        config.setSharedMemoryType(MEMTYPE_SHARED_POSIX);
+        config.setMaxReconnectAttempts(0);
+        client.setConfig(config);
+        if (INC_OK != client.connectTo(iString("unix://") + iString::fromUtf8(m_path)))
+            return false;
+
+        const auto acceptDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (m_peer < 0 && std::chrono::steady_clock::now() < acceptDeadline) {
+            iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+            pollfd pending = {m_listener, POLLIN, 0};
+            if (::poll(&pending, 1, 10) > 0) m_peer = ::accept(m_listener, nullptr, nullptr);
+        }
+
+        iINCMessage hello(INC_MSG_INVALID, 0, 0);
+        if (m_peer < 0 || !readFrame(hello) || INC_MSG_HANDSHAKE != hello.type())
+            return false;
+        iINCServerConfig serverConfig;
+        iINCHandshake handshake(iINCHandshake::ROLE_SERVER);
+        handshake.setServerConfig(&serverConfig);
+        iINCMessage welcome(INC_MSG_HANDSHAKE_ACK, 1, hello.sequenceNumber());
+        welcome.payload().setData(handshake.processHandshake(hello.payload().data()));
+        if (!writeFrame(welcome))
+            return false;
+        const auto connectDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (client.state() != iINCContext::STATE_CONNECTED && std::chrono::steady_clock::now() < connectDeadline)
+            iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+        return iINCContext::STATE_CONNECTED == client.state();
+    }
+
+    /// Answers the STREAM_OPEN of @a stream with the given shared memory offer and waits until it attaches.
+    bool attachStream(iINCStream& stream, xuint16 type, const iByteArray& name, xint32 size)
+    {
+        iINCMessage open(INC_MSG_INVALID, 0, 0);
+        if (!stream.attach(iINCStream::MODE_READ) || !readFrame(open) || INC_MSG_STREAM_OPEN != open.type())
+            return false;
+        iINCMessage reply(INC_MSG_STREAM_OPEN_ACK, open.channelID(), open.sequenceNumber());
+        reply.payload().putUint32(7);
+        reply.payload().putBool(true);
+        reply.payload().putUint16(type);
+        reply.payload().putBytes(name);
+        reply.payload().putInt32(size);
+        if (!writeFrame(reply))
+            return false;
+        const auto attachDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (stream.state() != iINCStream::STATE_ATTACHED && std::chrono::steady_clock::now() < attachDeadline)
+            iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+        return iINCStream::STATE_ATTACHED == stream.state();
+    }
+
+private:
+    bool readFrame(iINCMessage& message)
+    {
+        iByteArray wire;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+            char buffer[4096];
+            const ssize_t size = ::recv(m_peer, buffer, sizeof(buffer), MSG_DONTWAIT);
+            if (size > 0) wire.append(buffer, size);
+            if (wire.size() < static_cast<xsizetype>(sizeof(iINCMessageHeader))) continue;
+            const xint32 length = message.parseHeader(iByteArrayView(wire.constData(), sizeof(iINCMessageHeader)));
+            if (length < 0) return false;
+            if (wire.size() < static_cast<xsizetype>(sizeof(iINCMessageHeader)) + length) continue;
+            message.payload().setData(wire.mid(sizeof(iINCMessageHeader), length));
+            return true;
+        }
+        return false;
+    }
+
+    bool writeFrame(const iINCMessage& message)
+    {
+        const iINCMessageHeader header = message.header();
+        iByteArray wire(reinterpret_cast<const char*>(&header), sizeof(header));
+        wire.append(message.payload().data());
+        return ::send(m_peer, wire.constData(), wire.size(), 0) == wire.size();
+    }
+
+    const iByteArray m_path;
+    int m_listener;
+    int m_peer;
+};
+
+TEST(SharedMemoryRegression, ClientIgnoresUnofferedServerType)
+{
+    ScriptedServer server;
+    ASSERT_TRUE(server.isListening());
+    iINCContext client(iString("UnofferedTypeClient"));
+    ASSERT_TRUE(server.connectClient(client));
+
+    // Answer the stream with a private pool the client never offered.
+    iINCStream stream(iString("UnofferedTypeStream"), &client);
+    EXPECT_TRUE(server.attachStream(stream, MEMTYPE_PRIVATE, iByteArray("ix-unoffered"), 64 * 1024));
+    client.close();
+}
+
+TEST(SharedMemoryRegression, ClientCapsPoolSizeOfferedByServer)
+{
+    ScriptedServer server;
+    ASSERT_TRUE(server.isListening());
+    iINCContext client(iString("OversizedPoolClient"));
+    ASSERT_TRUE(server.connectClient(client));
+
+    // 2 GiB is beyond the shared memory limit; the client keeps its configured size instead of aborting.
+    iINCStream stream(iString("OversizedPoolStream"), &client);
+    ASSERT_TRUE(server.attachStream(stream, MEMTYPE_SHARED_POSIX, iByteArray("ix-shm"), 0x7fffffff));
+    EXPECT_FALSE(stream.acquireBuffer(1024).isNull());
+    client.close();
+}
+
 class UnavailableSharedMemoryRegression : public ConnectionRegression {
 protected:
     // memfd support is not built in here, so both the global and per-connection pool creation fail
@@ -1180,6 +1716,56 @@ TEST_F(UnavailableSharedMemoryRegression, NegotiatedTypeMatchesServerPool)
             pool = static_cast<iINCProtocol*>(child)->mempool();
     }
     EXPECT_EQ(pool ? static_cast<int>(pool->type()) : 0, static_cast<int>(negotiated));
+}
+
+class SharedMemoryFallbackRegression : public ConnectionRegression {
+protected:
+    void configureServer(iINCServerConfig& config) override {
+        config.setDisableSharedMemory(false);
+        config.setSharedMemoryType(MEMTYPE_SHARED_MEMFD | MEMTYPE_SHARED_POSIX);
+    }
+};
+
+// A preferred type the build cannot create (memfd here) must not disable shared memory.
+TEST_F(SharedMemoryFallbackRegression, UnavailablePreferredTypeFallsBackToNextType)
+{
+    iINCHandshake handshake(iINCHandshake::ROLE_CLIENT);
+    iINCHandshakeData data = handshake.localData();
+    data.protocolVersion = 1;
+    data.nodeName = "ShmClient";
+    handshake.setLocalData(data);
+    iINCMessage hello(INC_MSG_HANDSHAKE, 0, 1);
+    hello.payload().setData(handshake.start());
+    sendFrame(hello);
+    ASSERT_GE(receiveFrame().size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+
+    iINCMessage request(INC_MSG_STREAM_OPEN, 0, 2);
+    request.payload().putString(iString("ShmChannel"));
+    request.payload().putUint32(iINCChannel::MODE_READ);
+    request.payload().putBool(true);
+    request.payload().putUint16(MEMTYPE_SHARED_MEMFD | MEMTYPE_SHARED_POSIX);
+    request.payload().putBytes(iByteArray("ix-shm-fallback"));
+    sendFrame(request);
+    const iByteArray wire = receiveFrame();
+    ASSERT_GE(wire.size(), static_cast<xsizetype>(sizeof(iINCMessageHeader)));
+    iINCTagStruct result;
+    result.setData(wire.mid(sizeof(iINCMessageHeader)));
+    xuint32 channel = 0;
+    bool negotiation = false;
+    xuint16 negotiated = 0;
+    ASSERT_TRUE(result.getUint32(channel));
+    ASSERT_TRUE(result.getBool(negotiation));
+    ASSERT_TRUE(negotiation);
+    ASSERT_TRUE(result.getUint16(negotiated));
+
+    iSharedDataPointer<iMemPool> pool;
+    for (iObject* child : server.accepted->children()) {
+        if (std::strcmp(child->metaObject()->className(), "iINCProtocol") == 0)
+            pool = static_cast<iINCProtocol*>(child)->mempool();
+    }
+    ASSERT_TRUE(pool);
+    EXPECT_NE(0, static_cast<int>(negotiated));
+    EXPECT_EQ(static_cast<int>(pool->type()), static_cast<int>(negotiated));
 }
 
 TEST_F(OperationRegression, ConcurrentCancellationCallsOnce)
@@ -1938,6 +2524,29 @@ TEST_F(INCProtocolUnitTest, PartialWrite_Header) {
     device->simulateReadyWrite();
     // Fourth write: +2 bytes = 32 (Header size)
     EXPECT_EQ(device->lastWrittenData.size(), 32);
+}
+
+TEST_F(INCProtocolUnitTest, WriteStallCountsFromTheLastProgress) {
+    iINCMessage first(INC_MSG_EVENT, 1, 1);
+    first.setFlags(INC_MSG_FLAG_NOACK);
+    first.payload().setData(iByteArray(40, 'a'));
+    iINCMessage second(INC_MSG_EVENT, 1, 2);
+    second.setFlags(INC_MSG_FLAG_NOACK);
+    second.payload().setData(iByteArray(40, 'b'));
+
+    // The peer takes only part of the first message
+    device->writeBudget = sizeof(iINCMessageHeader) + 20;
+    protocol->sendMessage(first);
+    protocol->sendMessage(second);
+    const xint64 firstStall = protocol->writeBlockedSince();
+    ASSERT_GT(firstStall, 0);
+
+    // Later it reads the rest of the first message but nothing of the second
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    device->writeBudget = 20;
+    device->simulateReadyWrite();
+    EXPECT_EQ(static_cast<xsizetype>(sizeof(iINCMessageHeader) + 40), device->lastWrittenData.size());
+    EXPECT_GE(protocol->writeBlockedSince() - firstStall, 40LL * 1000 * 1000);
 }
 
 TEST_F(INCProtocolUnitTest, PartialWrite_Payload) {

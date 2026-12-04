@@ -237,7 +237,7 @@ iMediaPlayerControl::iMediaPlayerControl(iObject *parent):
 */
 
 /*!
-    \fn iMediaPlayerControl::availablePlaybackRangesChanged(const iMediaTimeRange &ranges)
+    \fn iMediaPlayerControl::availablePlaybackRangesChanged(iMediaTimeRange ranges)
 
     Signals that the available media playback \a ranges have changed.
 
@@ -283,7 +283,7 @@ iMediaPlayerControl::iMediaPlayerControl(iObject *parent):
 */
 
 /*!
-    \fn iMediaPlayerControl::mediaChanged(const iString& content)
+    \fn iMediaPlayerControl::mediaChanged(iUrl content)
 
     Signals that the current media \a content has changed.
 */
@@ -331,7 +331,7 @@ iMediaPlayerControl::iMediaPlayerControl(iObject *parent):
     Signal emitted when playback rate changes to \a rate.
 */
 
-void iMediaPlayerControl::mediaChanged(const iUrl& content) ISIGNAL(mediaChanged, content)
+void iMediaPlayerControl::mediaChanged(iUrl content) ISIGNAL(mediaChanged, content)
 
 void iMediaPlayerControl::durationChanged(xint64 duration) ISIGNAL(durationChanged, duration)
 
@@ -353,7 +353,7 @@ void iMediaPlayerControl::bufferStatusChanged(int percentFilled) ISIGNAL(bufferS
 
 void iMediaPlayerControl::seekableChanged(bool seekable) ISIGNAL(seekableChanged, seekable)
 
-void iMediaPlayerControl::availablePlaybackRangesChanged(const iMediaTimeRange &ranges) ISIGNAL(availablePlaybackRangesChanged, ranges)
+void iMediaPlayerControl::availablePlaybackRangesChanged(iMediaTimeRange ranges) ISIGNAL(availablePlaybackRangesChanged, ranges)
 
 void iMediaPlayerControl::playbackRateChanged(xreal rate) ISIGNAL(playbackRateChanged, rate)
 

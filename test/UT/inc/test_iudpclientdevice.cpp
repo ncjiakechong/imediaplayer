@@ -251,7 +251,7 @@ static void pumpUntil(Done done, int milliseconds) {
         iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
 }
 
-TEST_F(iUDPClientDeviceTest, RejectedPendingClientIsForgotten) {
+TEST_F(iUDPClientDeviceTest, RejectedPeerIsForgotten) {
     ASSERT_EQ(m_serverDevice->bindOn("127.0.0.1", 0), INC_OK);
     ASSERT_TRUE(m_serverDevice->startEventMonitoring(iEventDispatcher::instance()));
     iObject listener;
@@ -268,21 +268,23 @@ TEST_F(iUDPClientDeviceTest, RejectedPendingClientIsForgotten) {
         sendDatagram(clientSock, m_serverDevice->localPort());
         pumpUntil([&]() { return rejected.size() >= round; }, 1000);
     }
-    // a datagram left unread would be announced again
+    // each datagram is announced once; the refused peer only comes back with the next one
     pumpUntil([]() { return false; }, 50);
     EXPECT_EQ(3u, rejected.size());
     close(clientSock);
 }
 
-TEST_F(iUDPClientDeviceTest, ServerCloseLeavesAcceptedPendingClientToOwner) {
+TEST_F(iUDPClientDeviceTest, ServerClosedWhileAnnouncingLeavesThePeerToItsOwner) {
     ASSERT_EQ(m_serverDevice->bindOn("127.0.0.1", 0), INC_OK);
     ASSERT_TRUE(m_serverDevice->startEventMonitoring(iEventDispatcher::instance()));
     iObject listener;
     std::unique_ptr<iINCDevice> accepted;
+    std::vector<xint32> errors;
     iUDPDevice* server = m_serverDevice;
     iObject::connect(m_serverDevice, &iINCDevice::newConnection, &listener, [&](iINCDevice* device) {
         accepted.reset(device);
-        server->close();  // shut down while the accepted client is still pending
+        iObject::connect(device, &iINCDevice::errorOccurred, &listener, [&](xint32 error) { errors.push_back(error); });
+        server->close();  // shut down while the new peer is being announced
     });
     int clientSock = socket(AF_INET, SOCK_DGRAM, 0);
     ASSERT_GE(clientSock, 0);
@@ -291,6 +293,57 @@ TEST_F(iUDPClientDeviceTest, ServerCloseLeavesAcceptedPendingClientToOwner) {
     pumpUntil([&]() { return accepted.get() != nullptr; }, 1000);
     ASSERT_TRUE(accepted.get() != nullptr);
     EXPECT_FALSE(accepted->isOpen());
+    // the owner learns that the socket is gone, as from a failed stream
+    EXPECT_EQ(std::vector<xint32>(1, static_cast<xint32>(INC_ERROR_DISCONNECTED)), errors);
     accepted.reset();
+    close(clientSock);
+}
+
+TEST_F(iUDPClientDeviceTest, WritableSocketResumesWaitingPeer) {
+    ASSERT_EQ(m_serverDevice->bindOn("127.0.0.1", 0), INC_OK);
+    ASSERT_TRUE(m_serverDevice->startEventMonitoring(iEventDispatcher::instance()));
+    iObject listener;
+    std::unique_ptr<iINCDevice> peer;
+    iObject::connect(m_serverDevice, &iINCDevice::newConnection, &listener, [&](iINCDevice* device) {
+        peer.reset(device);
+    });
+    int clientSock = socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(clientSock, 0);
+    sendDatagram(clientSock, m_serverDevice->localPort());
+    pumpUntil([&]() { return peer.get() != nullptr; }, 1000);
+    ASSERT_TRUE(peer.get() != nullptr);
+
+    int resumed = 0;
+    iObject::connect(peer.get(), &iIODevice::bytesWritten, &listener, [&](xint64) { ++resumed; });
+    // what a protocol does after a short write: wait until the shared socket is writable again
+    peer->configEventAbility(true, true);
+    pumpUntil([&]() { return resumed > 0; }, 1000);
+    EXPECT_GT(resumed, 0);
+    peer->configEventAbility(true, false);
+    peer.reset();
+    close(clientSock);
+}
+
+TEST_F(iUDPClientDeviceTest, ServerCloseEndsItsPeers) {
+    ASSERT_EQ(m_serverDevice->bindOn("127.0.0.1", 0), INC_OK);
+    ASSERT_TRUE(m_serverDevice->startEventMonitoring(iEventDispatcher::instance()));
+    iObject listener;
+    std::unique_ptr<iINCDevice> peer;
+    std::vector<xint32> errors;
+    iObject::connect(m_serverDevice, &iINCDevice::newConnection, &listener, [&](iINCDevice* device) {
+        peer.reset(device);
+        iObject::connect(device, &iINCDevice::errorOccurred, &listener, [&](xint32 error) { errors.push_back(error); });
+    });
+    int clientSock = socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(clientSock, 0);
+    sendDatagram(clientSock, m_serverDevice->localPort());
+    pumpUntil([&]() { return peer.get() != nullptr; }, 1000);
+    ASSERT_TRUE(peer.get() != nullptr);
+
+    // a peer learns that the socket it shares is gone, and is closed
+    m_serverDevice->close();
+    EXPECT_EQ(std::vector<xint32>(1, static_cast<xint32>(INC_ERROR_DISCONNECTED)), errors);
+    EXPECT_FALSE(peer->isOpen());
+    peer.reset();
     close(clientSock);
 }

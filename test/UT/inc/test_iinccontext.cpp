@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 #include <core/inc/iinccontext.h>
+#include <core/inc/iincstream.h>
 #include <core/kernel/icoreapplication.h>
 
 using namespace iShell;
@@ -57,6 +58,15 @@ TEST_F(INCContextUnitTest, InitialServerInfo)
     iINCContext context(iString("TestClient"));
     // Server name should be empty before connection
     EXPECT_TRUE(context.getServerName().isEmpty());
+}
+
+TEST_F(INCContextUnitTest, AckWithoutConnectionIsIgnored)
+{
+    iINCContext context(iString("TestClient"));
+    iINCStream stream(iString("LateAck"), &context);
+    // Data received before a disconnect can be acknowledged after it.
+    stream.ackDataReceived(1, false, 0);
+    EXPECT_EQ(iINCContext::STATE_READY, context.state());
 }
 
 TEST_F(INCContextUnitTest, ConstructAndDestructMultipleTimes)

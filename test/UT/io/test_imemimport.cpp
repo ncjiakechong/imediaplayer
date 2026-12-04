@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 #include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
 
 using namespace iShell;
 
@@ -117,6 +119,19 @@ TEST_F(MemImportRegression, ByteArrayViewSurvivesImporterTeardown)
     delete importer;
     importer = nullptr;
     EXPECT_EQ(iByteArray(64, '\x5a'), iByteArray(view.constData(), 64));
+}
+
+TEST_F(MemImportRegression, WritingToAnImportedViewCopiesItFirst)
+{
+    iByteArray view = importView(blockId, offset, length);
+    ASSERT_FALSE(view.isNull());
+    // The view is the block's only holder, yet the exporter's memory must not change
+    const char* shared = view.constData();
+    char* writable = view.data();
+    EXPECT_NE(shared, writable);
+    std::memset(writable, 'w', 64);
+    EXPECT_EQ(iByteArray(64, 'w'), view.left(64));
+    EXPECT_EQ(iByteArray(64, '\x5a'), iByteArray(static_cast<const char*>(source->data().value()), 64));
 }
 
 TEST_F(MemImportRegression, RevokedBlockKeepsViewAndCanBeImportedAgain)
@@ -244,4 +259,33 @@ TEST_F(MemImportRegression, ReleaseCallbackDoesNotHoldImportLock)
     second->deref();
     EXPECT_EQ(2, releases.load());
     EXPECT_EQ(0, pool->getStat().nImported.value());
+}
+
+TEST_F(MemImportRegression, PosixReferenceIgnoresCachedPeerDescriptor)
+{
+    // A peer may have passed a descriptor earlier; it must not be taken for a POSIX segment.
+    const int stray = ::open("/dev/null", O_RDONLY);
+    ASSERT_GE(stray, 0);
+    iMemBlock* block = importer->get(type, blockId, shmId, stray, offset, length, false);
+    ::close(stray);
+    ASSERT_NE(nullptr, block);
+    EXPECT_EQ(0x5a, static_cast<const unsigned char*>(block->data().value())[0]);
+    block->deref();
+}
+
+TEST_F(MemImportRegression, ForeignPoolBlockIsCopiedOnExport)
+{
+    iSharedDataPointer<iMemPool> foreign(iMemPool::create("foreign", "ix-foreign", MEMTYPE_SHARED_POSIX, 1024 * 1024, true));
+    ASSERT_TRUE(foreign);
+    iSharedDataPointer<iMemBlock> block(iMemBlock::new4Pool(foreign.data(), 64));
+    ASSERT_TRUE(block);
+    std::memset(block->data().value(), 0x6b, 64);
+    uint copyId = 0, copyShmId = 0;
+    size_t copyOffset = 0, copyLength = 0;
+    ASSERT_EQ(0, exporter->put(block.data(), &type, &copyId, &copyShmId, &descriptor, &copyOffset, &copyLength));
+    EXPECT_EQ(shmId, copyShmId);
+    ASSERT_GE(copyLength, 64u);
+    const iByteArray view = importView(copyId, copyOffset, copyLength);
+    ASSERT_FALSE(view.isNull());
+    EXPECT_EQ(iByteArray(64, '\x6b'), iByteArray(view.constData(), 64));
 }

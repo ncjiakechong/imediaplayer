@@ -32,13 +32,14 @@ enum iINCMessageType {
     INC_MSG_UNSUBSCRIBE     = ((1 + 5) << 1),     ///< Unsubscribe from events
     INC_MSG_UNSUBSCRIBE_ACK = ((1 + 5) << 1) + 1, ///< Unsubscribe acknowledgement
     INC_MSG_STREAM_OPEN     = ((1 + 6) << 1),     ///< Open shared memory stream
-    INC_MSG_STREAM_OPEN_ACK = ((1 + 6) << 1) + 1, ///< Open shared memory stream acknowledgement
+    INC_MSG_STREAM_OPEN_ACK = ((1 + 6) << 1) + 1, ///< Granted: uint32 channel id, bool SHM info, then the SHM fields; refused: only an int32 error code
     INC_MSG_STREAM_CLOSE    = ((1 + 7) << 1),     ///< Close shared memory stream
     INC_MSG_STREAM_CLOSE_ACK = ((1 + 7) << 1) + 1, ///< Close shared memory stream acknowledgement
     INC_MSG_BINARY_DATA     = ((1 + 8) << 1),     ///< Binary data with optional SHM reference
     INC_MSG_BINARY_DATA_ACK = ((1 + 8) << 1) + 1, ///< Binary data with optional SHM reference acknowledgement
     INC_MSG_PING            = ((1 + 9) << 1),     ///< Keepalive ping
-    INC_MSG_PONG            = ((1 + 9) << 1) + 1  ///< Keepalive pong
+    INC_MSG_PONG            = ((1 + 9) << 1) + 1, ///< Keepalive pong
+    INC_MSG_BYEBYE          = ((1 + 10) << 1)     ///< Sender closes the connection; payload: int32 error code
 };
 
 /// @brief Message flags for binary data transfer

@@ -162,7 +162,7 @@ iTcpDevice* iINCEngine::createTcpClient(const ParsedUrl& url)
         return IX_NULLPTR;
     }
 
-    ilog_info("Created TCP client to", url.host, ":", url.port);
+    ilog_debug("Created TCP client to", url.host, ":", url.port);
     return device;
 }
 
@@ -189,7 +189,7 @@ iUnixDevice* iINCEngine::createUnixClient(const ParsedUrl& url)
         return IX_NULLPTR;
     }
 
-    ilog_info("Created unix socket client to", url.path);
+    ilog_debug("Created unix socket client to", url.path);
     return device;
 }
 
@@ -215,7 +215,7 @@ iUDPDevice* iINCEngine::createUdpClient(const ParsedUrl& url)
         return IX_NULLPTR;
     }
 
-    ilog_info("Created UDP client to", url.host, ":", url.port);
+    ilog_debug("Created UDP client to", url.host, ":", url.port);
     return device;
 }
 
@@ -242,7 +242,7 @@ iRtpDevice* iINCEngine::createRtpClient(const ParsedUrl& url)
         return IX_NULLPTR;
     }
 
-    ilog_info("Created RTP client to", url.host, ":", url.port);
+    ilog_debug("Created RTP client to", url.host, ":", url.port);
     return device;
 }
 

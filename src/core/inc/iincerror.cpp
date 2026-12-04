@@ -11,7 +11,8 @@
 
 namespace iShell {
 
-const char* iINCErrorString(iINCError error)
+// An integer rather than iINCError: a code from a peer may lie outside the enum's range
+const char* iINCErrorString(xint32 error)
 {
     switch (error) {
         case INC_OK:

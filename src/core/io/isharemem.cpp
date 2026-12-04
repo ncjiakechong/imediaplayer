@@ -242,8 +242,13 @@ iShareMem* iShareMem::createSharedMem(const char* prefix, MemType type, size_t s
 }
 
 iShareMem* iShareMem::create(const char* prefix, MemType type, size_t size, mode_t mode) {
-    IX_ASSERT((size > 0) && (size <= MAX_SHM_SIZE));
     IX_ASSERT(!(mode & ~0777) && (mode >= 0600));
+
+    // The size may come from configuration or a peer, so it is checked rather than asserted.
+    if ((0 == size) || (size > MAX_SHM_SIZE)) {
+        ilog_warn("Invalid shared memory size: ", size);
+        return IX_NULLPTR;
+    }
 
     /* Round up to make it page aligned */
     size = ix_page_align(size);

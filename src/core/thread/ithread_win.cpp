@@ -234,8 +234,8 @@ iThreadImpl::~iThreadImpl()
     if (m_platform) CloseHandle(m_platform);
 }
 
-// Caller must lock the mutex
-void iThreadImpl::setPriority()
+// Caller must lock the mutex; the analysis cannot tell that m_thread is that caller.
+IX_NO_THREAD_SAFETY_ANALYSIS void iThreadImpl::setPriority()
 {
     int prio;
     switch (m_thread->m_priority) {
@@ -335,7 +335,8 @@ unsigned int __stdcall __internal_thread_func(void *userdata)
     return 0;
 }
 
-bool iThreadImpl::start()
+// Caller must lock the mutex; the analysis cannot tell that m_thread is that caller.
+IX_NO_THREAD_SAFETY_ANALYSIS bool iThreadImpl::start()
 {
     m_platform = CreateThread(IX_NULLPTR, m_thread->m_stackSize,
                              reinterpret_cast<LPTHREAD_START_ROUTINE>(__internal_thread_func),

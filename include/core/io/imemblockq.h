@@ -271,7 +271,7 @@ private:
     iMBQListItem* m_blocksTail;
     iMBQListItem* m_currentRead;
     iMBQListItem* m_currentWrite;
-    xuint8     m_nBlocks;
+    unsigned   m_nBlocks;
     size_t     m_maxLength;
     size_t     m_tLength;
     size_t     m_base;

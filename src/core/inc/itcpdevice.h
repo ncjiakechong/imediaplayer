@@ -99,6 +99,8 @@ public:
 
     bool isLocal() const IX_OVERRIDE;
 
+    void shutdownWrite() IX_OVERRIDE;
+
     int getSocketError();
     void handleConnectionComplete();
 

@@ -12,8 +12,6 @@
 #include <algorithm>
 #include <core/io/ilog.h>
 #include <core/kernel/ievent.h>
-#include <core/thread/imutex.h>
-#include <core/thread/iscopedlock.h>
 #include <core/inc/iincstream.h>
 #include <core/inc/iinccontext.h>
 #include <core/inc/iincoperation.h>
@@ -197,6 +195,11 @@ iSharedDataPointer<iINCOperation> iINCStream::write(xint64 pos, const iByteArray
     return m_context->sendBinaryData(m_channelId, pos, data);
 }
 
+iByteArray iINCStream::acquireBuffer(xsizetype size)
+{
+    return m_context->acquireBuffer(size);
+}
+
 void iINCStream::onBinaryDataReceived(iINCConnection*, xuint32 /*channelId*/, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data)
 {
     invokeMethod(this, &iINCStream::dataReceived, seqNum, broadcast, pos, data);
@@ -245,6 +248,18 @@ void iINCStream::channelAllocationFinished(iSharedDataPointer<iINCOperation> ope
 
     // Operation cancelled
     if (iINCOperation::STATE_DONE != op->getState()) {
+        return;
+    }
+
+    // A server at its channel limit answers with just an error code; a channel may free up later
+    xint32 refusal = INC_OK;
+    iINCTagStruct status = op->resultData();
+    if (status.getInt32(refusal)) {
+        ilog_warn("[", stream->objectName(), "][", stream->m_channelId, "][", op->sequenceNumber(),
+                    "] Channel allocation refused with error code:", refusal);
+        iObject::invokeMethod(stream, &iINCStream::setState, STATE_DETACHED);
+        iObject::invokeMethod(stream, &iINCStream::error, refusal);
+        iObject::invokeMethod(stream, &iINCStream::scheduleReconnect);
         return;
     }
 

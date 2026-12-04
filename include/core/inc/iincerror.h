@@ -78,9 +78,9 @@ enum iINCError {
 };
 
 /// @brief Get human-readable error message
-/// @param error Error code
+/// @param error An iINCError, or any code a peer sent; codes it does not know give "Unknown error"
 /// @return Error description string
-IX_CORE_EXPORT const char* iINCErrorString(iINCError error);
+IX_CORE_EXPORT const char* iINCErrorString(xint32 error);
 
 } // namespace iShell
 

@@ -89,7 +89,7 @@ void iMediaPlayer::mediaStatusChangedNotify(iMediaPlayer::MediaStatus s)
     }
 }
 
-void iMediaPlayer::errorNotify(int error, const iString &errorString)
+void iMediaPlayer::errorNotify(int error, iString errorString)
 {
     m_error = Error(error);
     m_errorString = errorString;
@@ -566,7 +566,7 @@ iMultimedia::AvailabilityStatus iMediaPlayer::availability() const
 */
 
 /*!
-    \fn void iMediaPlayer::mediaChanged(const iString &media);
+    \fn void iMediaPlayer::mediaChanged(iUrl media);
 
     Signals that the media source has been changed to \a media.
 
@@ -574,7 +574,7 @@ iMultimedia::AvailabilityStatus iMediaPlayer::availability() const
 */
 
 /*!
-    \fn void iMediaPlayer::currentMediaChanged(const iString &media);
+    \fn void iMediaPlayer::currentMediaChanged(iUrl media);
 
     Signals that the current playing content has been changed to \a media.
 
@@ -872,9 +872,9 @@ iMultimedia::AvailabilityStatus iMediaPlayer::availability() const
             iAbstractVideoSurface \l {setVideoOutput()}{output}.
 */
 
-void iMediaPlayer::mediaChanged(const iUrl &media) ISIGNAL(mediaChanged, media)
+void iMediaPlayer::mediaChanged(iUrl media) ISIGNAL(mediaChanged, media)
 
-void iMediaPlayer::currentMediaChanged(const iUrl &media) ISIGNAL(currentMediaChanged, media)
+void iMediaPlayer::currentMediaChanged(iUrl media) ISIGNAL(currentMediaChanged, media)
 
 void iMediaPlayer::stateChanged(State newState) ISIGNAL(stateChanged, newState)
 

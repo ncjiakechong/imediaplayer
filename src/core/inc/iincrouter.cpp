@@ -13,7 +13,6 @@
 #include <core/inc/iincerror.h>
 #include <core/inc/iincoperation.h>
 #include <core/kernel/ieventdispatcher.h>
-#include <core/utils/iregularexpression.h>
 
 #include <core/io/ilog.h>
 
@@ -55,6 +54,7 @@ struct iINCRouter::ClientBridge
     iINCDevice*         upstreamDevice;
     iINCProtocol*       upstreamProto;
     iByteArray          upPayload;
+    iByteArray          downAck;           ///< Answer to the client's handshake, repeated when a datagram client lost it
     xuint32             clientSeqNum;
     bool                handshakeComplete;
     iString             clientTargetServer;
@@ -74,7 +74,7 @@ struct iINCRouter::ClientBridge
 
     void onConnected()              { router->handleUpstreamConnected(this); }
     void onMessage(iINCMessage msg) { router->handleUpstreamRawMessage(this, msg); }
-    void onDownMessage(iINCMessage msg) { if (msg.type() == INC_MSG_BINARY_DATA_ACK) router->onConnectionMessageReceived(downstream, msg); }
+    void onDownMessage(iINCMessage msg) { if ((msg.type() == INC_MSG_BINARY_DATA_ACK) && !downstream->isClosing()) router->onConnectionMessageReceived(downstream, msg); }
     void onError(xint32 ec)         { router->onUpstreamError(this, ec); }
     void onDisconnected()           { router->onUpstreamDisconnected(this); }
     void onUpBinaryData(xuint32 ch, xuint32 seq, bool broadcast, xint64 pos, iByteArray data)
@@ -125,7 +125,13 @@ iINCRouter::~iINCRouter()
 void iINCRouter::addRoute(const iStringView& fromPattern, const iStringView& toTarget)
 {
     RouteEntry entry;
-    entry.fromPattern = fromPattern.toString();
+    entry.fromPattern = iRegularExpression(fromPattern.toString());
+    // Such a route can never match; said once here rather than for every client routed past it
+    if (!entry.fromPattern.isValid()) {
+        ilog_warn("[", objectName(), "] Ignoring route with invalid pattern ", fromPattern, ": ", entry.fromPattern.errorString());
+        return;
+    }
+
     entry.toTarget = toTarget.toString();
     m_routes.push_back(entry);
 }
@@ -139,15 +145,8 @@ iString iINCRouter::resolveRoute(const iINCConnection* conn) const
 {
     iString peerAddr = conn->peerAddress(true);
     for (std::list<RouteEntry>::const_iterator it = m_routes.begin(); it != m_routes.end(); ++it) {
-        iRegularExpression re(it->fromPattern);
-        if (!re.isValid()) {
-            ilog_warn("Router: invalid route pattern: ", it->fromPattern);
-            continue;
-        }
-        iRegularExpressionMatch m = re.match(peerAddr);
-        if (m.hasMatch()) {
+        if (it->fromPattern.match(peerAddr).hasMatch())
             return it->toTarget;
-        }
     }
     return iString();
 }
@@ -161,7 +160,7 @@ iINCRouter::ClientBridge* iINCRouter::findBridge(xuint32 connId)
     return IX_NULLPTR;
 }
 
-void iINCRouter::removeBridge(xuint32 connId)
+void iINCRouter::removeBridge(xuint32 connId, xint32 errorCode)
 {
     BridgeMap::iterator it = m_bridges.find(connId);
     if (it == m_bridges.end()) return;
@@ -183,6 +182,8 @@ void iINCRouter::removeBridge(xuint32 connId)
         iObject::disconnect(bridge->downstream->m_protocol->device(), IX_NULLPTR, bridge, IX_NULLPTR);
     if (bridge->upstreamProto) {
         bridge->upstreamProto->moveToThread(iThread::currentThread());
+        // An upstream reached over datagrams would otherwise keep serving the bridge until its timeout
+        bridge->upstreamProto->sendByebye(0, errorCode);
         bridge->upstreamProto->deleteLater();
     }
     delete bridge;
@@ -190,7 +191,7 @@ void iINCRouter::removeBridge(xuint32 connId)
 
 void iINCRouter::onConnectionClosed(iINCConnection* conn)
 {
-    removeBridge(conn->connectionId());
+    removeBridge(conn->connectionId(), INC_OK);
 }
 
 void iINCRouter::handleUpstreamConnected(ClientBridge* bridge)
@@ -207,6 +208,16 @@ void iINCRouter::handleUpstreamRawMessage(ClientBridge* bridge, const iINCMessag
     // Phase 3: intercept first HANDSHAKE_ACK from upstream server
     if (!bridge->handshakeComplete && msg.type() == INC_MSG_HANDSHAKE_ACK) {
         handleHandshakeAck(bridge, msg);
+        return;
+    }
+
+    // The upstream says BYEBYE, refusing the bridge or ending it: its error code is the client's
+    // answer too, and the client is the one left to hang up
+    if (INC_MSG_BYEBYE == msg.type()) {
+        xint32 errorCode = bridge->handshakeComplete ? INC_ERROR_DISCONNECTED : INC_ERROR_UPSTREAM_UNREACHABLE;
+        msg.payload().getInt32(errorCode);
+        if (bridge->downstream)
+            bridge->downstream->byebye(errorCode);
         return;
     }
 
@@ -228,8 +239,9 @@ void iINCRouter::handleHandshakeAck(ClientBridge* bridge, const iINCMessage& msg
         ilog_error("Router: failed to parse upstream handshake ACK");
         iINCConnection* ds = bridge->downstream;
         xuint32 connId = ds ? ds->connectionId() : 0;
-        removeBridge(connId);
-        if (ds) ds->close();
+        removeBridge(connId, INC_ERROR_HANDSHAKE_FAILED);
+        // The client is not at fault, and the upstream may recover
+        if (ds) ds->byebye(INC_ERROR_UPSTREAM_UNREACHABLE);
         return;
     }
 
@@ -238,13 +250,14 @@ void iINCRouter::handleHandshakeAck(ClientBridge* bridge, const iINCMessage& msg
     if (!bridge->clientTargetServer.isEmpty()
         && (bridge->clientTargetServer != bridge->resolvedUrl)
         && !bridge->clientTargetServer.endsWith(serverData.nodeName)) {
-        ilog_error("Router: server identity mismatch, client expected: ",
+        // The client names the server it expects, so it can make this fail as often as it connects
+        ilog_debug("Router: server identity mismatch, client expected: ",
                     bridge->clientTargetServer, ", got nodeName: ",
                     serverData.nodeName, ", resolvedUrl: ", bridge->resolvedUrl);
         iINCConnection* ds = bridge->downstream;
         xuint32 connId = ds ? ds->connectionId() : 0;
-        removeBridge(connId);
-        if (ds) ds->close();
+        removeBridge(connId, INC_ERROR_HANDSHAKE_FAILED);
+        if (ds) refuseHandshake(ds, INC_ERROR_SERVER_NOT_FOUND, iString("server identity mismatch"));
         return;
     }
 
@@ -257,28 +270,42 @@ void iINCRouter::handleHandshakeAck(ClientBridge* bridge, const iINCMessage& msg
     ackData.hopCount = serverData.hopCount;
 
     if (bridge->downstream) {
-        iINCMessage ackMsg(INC_MSG_HANDSHAKE_ACK, bridge->downstream->connectionId(), bridge->clientSeqNum);
-        ackMsg.payload().setData(iINCHandshake::serializeHandshakeData(ackData));
-        bridge->downstream->sendMessage(ackMsg);
+        iINCConnection* downstream = bridge->downstream;
+        const xuint32 downstreamId = downstream->connectionId();
+        // Limits apply before the client learns that the bridge is up; a refusal tears the bridge down
+        if (!admitEstablished(downstream))
+            return;
 
-        bridge->downstream->setPeerName(serverData.nodeName);
-        bridge->downstream->setPeerProtocolVersion(serverData.protocolVersion);
+        bridge->downAck = iINCHandshake::serializeHandshakeData(ackData);
+        iINCMessage ackMsg(INC_MSG_HANDSHAKE_ACK, downstreamId, bridge->clientSeqNum);
+        ackMsg.payload().setData(bridge->downAck);
+        downstream->sendMessage(ackMsg);
+        // A failed write closes the downstream connection, and its teardown deletes the bridge.
+        if (findBridge(downstreamId) != bridge)
+            return;
+
+        downstream->setPeerName(serverData.nodeName);
+        downstream->setPeerProtocolVersion(serverData.protocolVersion);
 
         // Resume downstream reads
-        if (bridge->downstream->m_protocol && bridge->downstream->m_protocol->device()) {
-            bridge->downstream->m_protocol->device()->configEventAbility(true, false);
+        if (downstream->m_protocol && downstream->m_protocol->device()) {
+            downstream->m_protocol->device()->configEventAbility(true, false);
         }
 
         // Clear downstream handshake handler (no longer needed)
-        bridge->downstream->clearHandshake();
+        downstream->clearHandshake();
     }
 
     bridge->handshakeComplete = true;
 
-    xuint32 connId = bridge->downstream ? bridge->downstream->connectionId() : 0;
+    // Without an IO thread these signals run their slots right here, which may tear the bridge down
+    iINCConnection* downstream = bridge->downstream;
+    xuint32 connId = downstream ? downstream->connectionId() : 0;
     ilog_info("Router: bridge established [", connId, "] \xe2\x86\x92 ", serverData.nodeName);
 
-    IEMIT upstreamConnected(bridge->downstream, serverData.nodeName);
+    if (downstream)
+        IEMIT invokeMethod(this, &iINCServer::clientReady, downstream);
+    IEMIT invokeMethod(this, &iINCRouter::upstreamConnected, downstream, serverData.nodeName);
 }
 
 // ---- Message interception (override of iINCServer) ----
@@ -300,9 +327,14 @@ void iINCRouter::onConnectionMessageReceived(iINCConnection* conn, const iINCMes
 
     // All other messages (including ACKs like BINARY_DATA_ACK): forward to upstream
     ClientBridge* bridge = findBridge(conn->connectionId());
-    if (!bridge || !bridge->handshakeComplete || !bridge->upstreamProto) {
-        ilog_warn("[", objectName(), "][", conn->connectionId(),
-                  "] No active bridge, dropping message type:", msg.type());
+    if (!bridge) {
+        closeOnViolation(conn, iString("request before handshake"));
+        return;
+    }
+
+    // Only a datagram request can overtake the bridge's setup, and datagrams may be lost anyway
+    if (!bridge->handshakeComplete || !bridge->upstreamProto) {
+        ilog_debug("[", objectName(), "][", conn->connectionId(), "] Bridge not ready, dropping message type:", msg.type());
         return;
     }
 
@@ -311,7 +343,9 @@ void iINCRouter::onConnectionMessageReceived(iINCConnection* conn, const iINCMes
         return;
     }
 
-    bridge->upstreamProto->sendMessage(msg);
+    // The client waits for the reply, which onUpstreamMessage() passes on; holding an operation here
+    // for each request would pile up with every one the upstream leaves unanswered
+    bridge->upstreamProto->forwardMessage(msg);
 }
 
 // ---- Upstream → Downstream forwarding ----
@@ -342,16 +376,33 @@ void iINCRouter::onUpstreamError(ClientBridge* bridge, xint32 errorCode)
 {
     if (!bridge->downstream) return;
 
+    // Before the bridge is up, any client can make this happen once per connection
+    if (!bridge->handshakeComplete) {
+        ilog_debug("[", objectName(), "][", bridge->downstream->connectionId(), "] Upstream error:", errorCode);
+        // A refusal from the upstream has been passed on already
+        if (!bridge->downstream->isClosing())
+            refuseHandshake(bridge->downstream, INC_ERROR_UPSTREAM_UNREACHABLE, iString("upstream unreachable"));
+        return;
+    }
+
     ilog_warn("[", objectName(), "][", bridge->downstream->connectionId(), "] Upstream error:", errorCode);
-    bridge->downstream->close();
+    bridge->downstream->byebye(INC_ERROR_DISCONNECTED);
 }
 
 void iINCRouter::onUpstreamDisconnected(ClientBridge* bridge)
 {
     if (!bridge->downstream) return;
 
+    if (!bridge->handshakeComplete) {
+        ilog_debug("[", objectName(), "][", bridge->downstream->connectionId(), "] Upstream disconnected");
+        if (!bridge->downstream->isClosing())
+            refuseHandshake(bridge->downstream, INC_ERROR_UPSTREAM_UNREACHABLE, iString("upstream unreachable"));
+        return;
+    }
+
     ilog_info("[", objectName(), "][", bridge->downstream->connectionId(), "] Upstream disconnected");
-    bridge->downstream->close();
+    // Passed on unless an upstream BYEBYE already was
+    bridge->downstream->byebye(INC_ERROR_DISCONNECTED);
 }
 
 // ---- Binary data forwarding ----
@@ -373,7 +424,7 @@ void iINCRouter::onUpstreamBinaryData(ClientBridge* bridge, xuint32 channel, xui
     static const xsizetype envelope = binaryCopyEnvelope();
     xint32 written = static_cast<xint32>(data.size());
     if (data.size() + envelope > iINCMessageHeader::MAX_MESSAGE_SIZE) {
-        ilog_warn("[", objectName(), "][", bridge->downstream->connectionId(), "] Frame too large to forward: ", data.size());
+        ilog_notice("[", objectName(), "][", bridge->downstream->connectionId(), "] Frame too large to forward: ", data.size());
         written = -1;
     } else {
         bridge->downstream->sendBinaryData(channel, pos, data);
@@ -388,7 +439,7 @@ void iINCRouter::onUpstreamBinaryData(ClientBridge* bridge, xuint32 channel, xui
 
 void iINCRouter::onDownstreamBinaryData(ClientBridge* bridge, xuint32 channel, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data)
 {
-    if (!bridge->handshakeComplete || !bridge->upstreamProto) return;
+    if (!bridge->handshakeComplete || !bridge->upstreamProto || bridge->downstream->isClosing()) return;
 
     // Fire-and-forget from the client stays fire-and-forget end to end.
     if (broadcast) {
@@ -463,7 +514,7 @@ void iINCRouter::handleStreamOpen(ClientBridge* bridge, iINCConnection* conn, co
     bool upstreamLocal = bridge->upstreamDevice && bridge->upstreamDevice->isLocal();
     if (downstreamLocal && upstreamLocal) {
         // Forward STREAM_OPEN as-is, let server negotiate SHM directly
-        bridge->upstreamProto->sendMessage(msg);
+        bridge->upstreamProto->forwardMessage(msg);
         return;
     }
 
@@ -485,7 +536,7 @@ void iINCRouter::handleStreamOpen(ClientBridge* bridge, iINCConnection* conn, co
     stripped.payload().putString(name);
     stripped.payload().putUint32(mode);
     stripped.payload().putBool(false);
-    bridge->upstreamProto->sendMessage(stripped);
+    bridge->upstreamProto->forwardMessage(stripped);
 }
 
 void iINCRouter::handleStreamOpenAck(ClientBridge* bridge, const iINCMessage& msg)
@@ -503,24 +554,36 @@ void iINCRouter::handleStreamOpenAck(ClientBridge* bridge, const iINCMessage& ms
 
     bridge->shmPassthrough = true;
     xuint32 connId = bridge->downstream ? bridge->downstream->connectionId() : 0;
-    ilog_info("[", objectName(), "][", connId, "] SHM passthrough enabled, type=", negotiatedShmType);
+    ilog_debug("[", objectName(), "][", connId, "] SHM passthrough enabled, type=", negotiatedShmType);
 }
 
 // ---- Router handshake (Phase 1 → Phase 2 → Phase 3) ----
 void iINCRouter::handleRouterHandshake(iINCConnection* conn, const iINCMessage& msg)
 {
-    // Guard against duplicate handshake (prevents bridge leak)
-    if (findBridge(conn->connectionId())) {
-        ilog_warn("[", objectName(), "][", conn->connectionId(), "] Duplicate handshake, closing connection");
-        conn->close();
+    ClientBridge* existing = findBridge(conn->connectionId());
+    if (existing) {
+        // A datagram client repeats its handshake when the answer was lost; a stream never loses one
+        if (!conn->m_protocol->device()->isDatagram()) {
+            closeOnViolation(conn, iString("repeated handshake"));
+            return;
+        }
+
+        // Still waiting for the upstream: its answer goes to the latest attempt
+        if (!existing->handshakeComplete) {
+            existing->clientSeqNum = msg.sequenceNumber();
+            return;
+        }
+
+        iINCMessage ackMsg(INC_MSG_HANDSHAKE_ACK, conn->connectionId(), msg.sequenceNumber());
+        ackMsg.payload().setData(existing->downAck);
+        conn->sendMessage(ackMsg);
         return;
     }
 
     // Phase 1: Parse client handshake
     iINCHandshakeData clientData;
     if (!iINCHandshake::deserializeHandshakeData(msg.payload().data(), clientData)) {
-        ilog_error("[", objectName(), "][", conn->connectionId(), "] Failed to parse client handshake");
-        conn->close();
+        refuseHandshake(conn, INC_ERROR_INVALID_MESSAGE, iString("invalid handshake"));
         return;
     }
 
@@ -528,8 +591,7 @@ void iINCRouter::handleRouterHandshake(iINCConnection* conn, const iINCMessage& 
 
     // Validate: hop count
     if (clientData.hopCount >= m_maxHopCount) {
-        ilog_error("[", objectName(), "][", conn->connectionId(), "] Hop limit exceeded: ", clientData.hopCount);
-        conn->close();
+        refuseHandshake(conn, INC_ERROR_HOP_LIMIT_EXCEEDED, iString("hop limit exceeded"));
         return;
     }
 
@@ -537,9 +599,8 @@ void iINCRouter::handleRouterHandshake(iINCConnection* conn, const iINCMessage& 
     iString peerAddr = conn->peerAddress(true);
     iString routeTarget = resolveRoute(conn);
     if (routeTarget.isEmpty()) {
-        ilog_error("[", objectName(), "][", conn->connectionId(), "] No matching route for client address: ", peerAddr);
-        IEMIT upstreamFailed(conn, peerAddr, INC_ERROR_SERVER_NOT_FOUND);
-        conn->close();
+        IEMIT invokeMethod(this, &iINCRouter::upstreamFailed, conn, peerAddr, static_cast<xint32>(INC_ERROR_SERVER_NOT_FOUND));
+        refuseHandshake(conn, INC_ERROR_SERVER_NOT_FOUND, iString("no route"));
         return;
     }
 
@@ -551,19 +612,21 @@ void iINCRouter::handleRouterHandshake(iINCConnection* conn, const iINCMessage& 
     conn->setPeerName(clientData.nodeName);
     conn->setPeerProtocolVersion(clientData.protocolVersion);
 
-    ilog_info("[", objectName(), "][", conn->connectionId(),
+    // Logged once the bridge is up; until then a client can repeat this as often as it connects
+    ilog_debug("[", objectName(), "][", conn->connectionId(),
               "] Routing ", clientData.nodeName, " (", peerAddr, ") -> ", routeTarget,
               " (hop=", clientData.hopCount, ")");
 
     // Phase 2: Create upstream connection to route target (reuse Server's engine)
     iINCDevice* upDevice = engine()->createClientTransport(routeTarget);
     if (!upDevice) {
-        ilog_error("[", objectName(), "][", conn->connectionId(),
+        // The transport said why; like a failure after connecting, every client routed here meets it
+        ilog_debug("[", objectName(), "][", conn->connectionId(),
                    "] Failed to connect upstream: ", routeTarget);
         if (conn->m_protocol && conn->m_protocol->device())
             conn->m_protocol->device()->configEventAbility(true, false);
-        IEMIT upstreamFailed(conn, routeTarget, INC_ERROR_UPSTREAM_UNREACHABLE);
-        conn->close();
+        IEMIT invokeMethod(this, &iINCRouter::upstreamFailed, conn, routeTarget, static_cast<xint32>(INC_ERROR_UPSTREAM_UNREACHABLE));
+        refuseHandshake(conn, INC_ERROR_UPSTREAM_UNREACHABLE, iString("upstream unreachable"));
         return;
     }
 
@@ -617,6 +680,8 @@ void iINCRouter::handleRouterHandshake(iINCConnection* conn, const iINCMessage& 
     // Remove the connection's normal channel dispatcher to avoid duplicate
     // handling (and duplicate ACKs for legacy non-broadcast messages).
     if (conn->m_protocol) {
+        // Frames forwarded from the upstream belong to channels only the upstream knows
+        conn->filterOutgoingFrames(false);
         iObject::disconnect(conn->m_protocol, &iINCProtocol::binaryDataReceived, conn, &iINCConnection::onBinaryDataReceived);
         iObject::connect(conn->m_protocol, &iINCProtocol::binaryDataReceived, bridge, &ClientBridge::onDownBinaryData, iShell::DirectConnection);
         iObject::connect(conn->m_protocol->device(), &iINCDevice::messageReceived, bridge, &ClientBridge::onDownMessage, iShell::DirectConnection);
@@ -647,9 +712,9 @@ void iINCRouter::handleRouterHandshake(iINCConnection* conn, const iINCMessage& 
                     "] Failed to start upstream event monitoring");
         if (conn->m_protocol && conn->m_protocol->device())
             conn->m_protocol->device()->configEventAbility(true, false);
-        IEMIT upstreamFailed(conn, targetServer, INC_ERROR_UPSTREAM_UNREACHABLE);
-        removeBridge(connId);
-        conn->close();
+        IEMIT invokeMethod(this, &iINCRouter::upstreamFailed, conn, targetServer, static_cast<xint32>(INC_ERROR_UPSTREAM_UNREACHABLE));
+        removeBridge(connId, INC_ERROR_INTERNAL);
+        conn->byebye(INC_ERROR_UPSTREAM_UNREACHABLE);
     }
 }
 

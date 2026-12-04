@@ -163,11 +163,15 @@
 #define IX_OS_OSX
 #endif
 
+/*
+   Language level
+*/
+
 // MSVC keeps __cplusplus at 199711L unless /Zc:__cplusplus is passed, so the language
 // level has to be read from _MSVC_LANG there or every MSVC build silently falls back to
 // the mutex-based atomics.
 #if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && (_MSVC_LANG >= 201103L))
-#define IX_HAVE_CXX11
+#  define IX_HAVE_CXX11
 #endif
 
 #ifndef IX_HAVE_CXX11
@@ -178,167 +182,168 @@
 #  endif
 #endif
 
-#if defined(_MSC_VER)
-#    define IX_DECL_EXPORT     __declspec(dllexport)
-#    define IX_DECL_IMPORT     __declspec(dllimport)
-#    define IX_FUNC_INFO       __FUNCSIG__
-#elif defined(__GNUC__)
-#    define IX_DECL_EXPORT     __attribute__((visibility("default")))
-#    define IX_DECL_IMPORT     __attribute__((visibility("default")))
-#    define IX_FUNC_INFO       __PRETTY_FUNCTION__
+// C++11 keywords, or what comes closest to them in C++98
+#ifdef IX_HAVE_CXX11
+#  define IX_NULLPTR                    nullptr
+#  define IX_TYPEOF(expr)               decltype(expr)
+#  define IX_CONSTEXPR                  constexpr
+#  define IX_OVERRIDE                   override
 #else
-#    define IX_DECL_EXPORT
-#    define IX_DECL_IMPORT
+#  define IX_NULLPTR                    NULL
+#  define IX_TYPEOF(expr)               __typeof__(expr)
+#  define IX_CONSTEXPR                  const
+#  define IX_OVERRIDE
 #endif
+
+/*
+   Compiler checks
+*/
+
+// GCC at least major.minor; Clang passes for GCC 4.2, as which it reports itself
+#if defined(__GNUC__) && defined(__GNUC_MINOR__)
+#  define IX_GNUC_PREREQ(major, minor)  (((__GNUC__ << 16) + __GNUC_MINOR__) >= (((major) << 16) + (minor)))
+#else
+#  define IX_GNUC_PREREQ(major, minor)  0
+#endif
+
+// Whether __attribute__((x)) is supported; always 0 on compilers that cannot tell, such as GCC < 5
+#if defined(__has_attribute)
+#  define IX_HAS_ATTRIBUTE(x)           __has_attribute(x)
+#else
+#  define IX_HAS_ATTRIBUTE(x)           0
+#endif
+
+/*
+   Symbol visibility and function names
+*/
+
+#if defined(_MSC_VER)
+#  define IX_DECL_EXPORT                __declspec(dllexport)
+#  define IX_DECL_IMPORT                __declspec(dllimport)
+#  define IX_FUNC_INFO                  __FUNCSIG__
+#elif defined(__GNUC__)
+#  define IX_DECL_EXPORT                __attribute__((visibility("default")))
+#  define IX_DECL_IMPORT                __attribute__((visibility("default")))
+#  define IX_FUNC_INFO                  __PRETTY_FUNCTION__
+#else
+#  define IX_DECL_EXPORT
+#  define IX_DECL_IMPORT
+#  define IX_FUNC_INFO                  __FUNCTION__
+#endif
+
+/*
+   Function, variable and type attributes. Each one expands to nothing where the compiler lacks
+   it, except IX_GCC_WEAKREF, which stays undefined because a weak reference cannot be emulated.
+
+     IX_GCC_PRINTF_ATTR(a,b)    argument a is a printf format for the arguments from b on
+     IX_GCC_SENTINEL            the variable arguments end with a null pointer
+     IX_GCC_NORETURN            the function never returns
+     IX_GCC_UNUSED              the function, variable or parameter may go unused
+     IX_GCC_DESTRUCTOR          the function runs when the process terminates
+     IX_GCC_PURE                the result depends only on the arguments and global state
+     IX_GCC_CONST               the result depends only on the arguments, a stricter IX_GCC_PURE
+     IX_GCC_DEPRECATED          any use draws a warning
+     IX_GCC_PACKED              the structure is packed in memory
+     IX_GCC_MALLOC              the result points to new memory, like the one of malloc()
+     IX_GCC_ALLOC_SIZE(x)       argument x is the size of the memory returned
+     IX_GCC_ALLOC_SIZE2(x,y)    the memory returned is argument x times argument y bytes
+     IX_GCC_WEAKREF(x)          a weak reference to symbol x
+     IX_ALWAYS_INLINE           inlined even where the optimizer would not
+     IX_FALLTHROUGH()           the switch case falls through on purpose
+*/
 
 #if defined(__GNUC__)
-#ifdef __MINGW32__
-/* libintl overrides printf with a #define. As this breaks this attribute,
- * it has a workaround. However the workaround isn't enabled for MINGW
- * builds (only cygwin) */
-#define IX_GCC_PRINTF_ATTR(a,b) __attribute__ ((format (__printf__, a, b)))
+#  if defined(__MINGW32__)
+     // libintl redefines printf, which breaks the plain name; the workaround only covers cygwin
+#    define IX_GCC_PRINTF_ATTR(a, b)    __attribute__((format(__printf__, a, b)))
+#  else
+#    define IX_GCC_PRINTF_ATTR(a, b)    __attribute__((format(printf, a, b)))
+#  endif
+#  define IX_GCC_NORETURN               __attribute__((noreturn))
+#  define IX_GCC_UNUSED                 __attribute__((unused))
+#  define IX_GCC_DESTRUCTOR             __attribute__((destructor))
+#  define IX_GCC_PURE                   __attribute__((pure))
+#  define IX_GCC_CONST                  __attribute__((const))
+#  define IX_GCC_DEPRECATED             __attribute__((deprecated))
+#  define IX_GCC_PACKED                 __attribute__((packed))
+#  define IX_GCC_MALLOC                 __attribute__((malloc))
+#  define IX_ALWAYS_INLINE              __attribute__((always_inline)) inline
 #else
-#define IX_GCC_PRINTF_ATTR(a,b) __attribute__ ((format (printf, a, b)))
-#endif
-#else
-/** If we're in GNU C, use some magic for detecting invalid format strings */
-#define IX_GCC_PRINTF_ATTR(a,b)
+#  define IX_GCC_PRINTF_ATTR(a, b)
+#  define IX_GCC_NORETURN
+#  define IX_GCC_UNUSED
+#  define IX_GCC_DESTRUCTOR
+#  define IX_GCC_PURE
+#  define IX_GCC_CONST
+#  define IX_GCC_DEPRECATED
+#  define IX_GCC_PACKED
+#  define IX_GCC_MALLOC
+#  if defined(_MSC_VER)
+#    define IX_ALWAYS_INLINE            __forceinline
+#  else
+#    define IX_ALWAYS_INLINE            inline
+#  endif
 #endif
 
-#if defined(__GNUC__) && (__GNUC__ >= 4)
-#define IX_GCC_SENTINEL __attribute__ ((sentinel))
+#if IX_GNUC_PREREQ(4, 0)
+#  define IX_GCC_SENTINEL               __attribute__((sentinel))
 #else
-/** Macro for usage of GCC's sentinel compilation warnings */
-#define IX_GCC_SENTINEL
+#  define IX_GCC_SENTINEL
 #endif
 
-#ifdef __GNUC__
-#define IX_GCC_NORETURN __attribute__((noreturn))
+#if IX_GNUC_PREREQ(4, 3) || IX_HAS_ATTRIBUTE(alloc_size)
+#  define IX_GCC_ALLOC_SIZE(x)          __attribute__((alloc_size(x)))
+#  define IX_GCC_ALLOC_SIZE2(x, y)      __attribute__((alloc_size(x, y)))
 #else
-/** Macro for no-return functions */
-#define IX_GCC_NORETURN
+#  define IX_GCC_ALLOC_SIZE(x)
+#  define IX_GCC_ALLOC_SIZE2(x, y)
 #endif
 
-#ifdef __GNUC__
-#define IX_GCC_UNUSED __attribute__ ((unused))
-#else
-/** Macro for not used function, variable or parameter */
-#define IX_GCC_UNUSED
+#if IX_GNUC_PREREQ(4, 2) && defined(__ELF__)
+#  define IX_GCC_WEAKREF(x)             __attribute__((weakref(#x)))
 #endif
 
-#ifdef __GNUC__
-#define IX_GCC_DESTRUCTOR __attribute__ ((destructor))
+#if IX_HAS_ATTRIBUTE(fallthrough)
+#  define IX_FALLTHROUGH()              __attribute__((fallthrough))
 #else
-/** Call this function when process terminates */
-#define IX_GCC_DESTRUCTOR
+#  define IX_FALLTHROUGH()              (void)0
 #endif
 
-#ifndef IX_GCC_PURE
-#ifdef __GNUC__
-#define IX_GCC_PURE __attribute__ ((pure))
-#else
-/** This function's return value depends only the arguments list and global state **/
-#define IX_GCC_PURE
-#endif
-#endif
+/*
+   Lock annotations, checked by Clang's -Wthread-safety; other compilers ignore them
+*/
 
-#ifndef IX_GCC_CONST
-#ifdef __GNUC__
-#define IX_GCC_CONST __attribute__ ((const))
+#if defined(__clang__)
+#  define IX_THREAD_ANNOTATION(x)       __attribute__((x))
 #else
-/** This function's return value depends only the arguments list (stricter version of IX_GCC_PURE) **/
-#define IX_GCC_CONST
+#  define IX_THREAD_ANNOTATION(x)
 #endif
-#endif
+#define IX_CAPABILITY(x)                IX_THREAD_ANNOTATION(capability(x))
+#define IX_SCOPED_CAPABILITY            IX_THREAD_ANNOTATION(scoped_lockable)
+#define IX_GUARDED_BY(x)                IX_THREAD_ANNOTATION(guarded_by(x))
+#define IX_REQUIRES(...)                IX_THREAD_ANNOTATION(requires_capability(__VA_ARGS__))
+#define IX_ACQUIRE(...)                 IX_THREAD_ANNOTATION(acquire_capability(__VA_ARGS__))
+#define IX_RELEASE(...)                 IX_THREAD_ANNOTATION(release_capability(__VA_ARGS__))
+#define IX_EXCLUDES(...)                IX_THREAD_ANNOTATION(locks_excluded(__VA_ARGS__))
+#define IX_NO_THREAD_SAFETY_ANALYSIS    IX_THREAD_ANNOTATION(no_thread_safety_analysis)
 
-#ifndef IX_GCC_DEPRECATED
-#ifdef __GNUC__
-#define IX_GCC_DEPRECATED __attribute__ ((deprecated))
-#else
-/** This function is deprecated **/
-#define IX_GCC_DEPRECATED
-#endif
-#endif
-
-#ifndef IX_GCC_PACKED
-#ifdef __GNUC__
-#define IX_GCC_PACKED __attribute__ ((packed))
-#else
-/** Structure shall be packed in memory **/
-#define IX_GCC_PACKED
-#endif
-#endif
-
-#ifndef IX_GCC_ALLOC_SIZE
-#if defined(__GNUC__) && (__GNUC__ >= 4) && (__GNUC_MINOR__ >= 3)
-#define IX_GCC_ALLOC_SIZE(x) __attribute__ ((__alloc_size__(x)))
-#define IX_GCC_ALLOC_SIZE2(x,y) __attribute__ ((__alloc_size__(x,y)))
-#else
-/** Macro for usage of GCC's alloc_size attribute */
-#define IX_GCC_ALLOC_SIZE(x)
-/** Macro for usage of GCC's alloc_size attribute */
-#define IX_GCC_ALLOC_SIZE2(x,y)
-#endif
-#endif
-
-#ifndef IX_GCC_MALLOC
-#ifdef __GNUC__
-#define IX_GCC_MALLOC __attribute__ ((malloc))
-#else
-/** Macro for usage of GCC's malloc attribute */
-#define IX_GCC_MALLOC
-#endif
-#endif
-
-#ifndef IX_GCC_WEAKREF
-#if defined(__GNUC__) && defined(__ELF__) && (((__GNUC__ == 4) && (__GNUC_MINOR__ > 1)) || (__GNUC__ > 4))
-/** Macro for usage of GCC's weakref attribute */
-#define IX_GCC_WEAKREF(x) __attribute__((weakref(#x)))
-#endif
-#endif
-
-#ifdef IX_HAVE_CXX11
-#define IX_NULLPTR nullptr
-#else
-#define IX_NULLPTR NULL
-#endif
-
-#ifdef IX_HAVE_CXX11
-#define IX_TYPEOF(expr) decltype(expr)
-#else
-#define IX_TYPEOF(expr) __typeof__(expr)
-#endif
-
-#ifdef IX_HAVE_CXX11
-#define IX_CONSTEXPR constexpr
-#else
-#define IX_CONSTEXPR const
-#endif
-
-#ifdef IX_HAVE_CXX11
-#define IX_OVERRIDE override
-#else
-#define IX_OVERRIDE
-#endif
+/*
+   General helpers
+*/
 
 /** Avoid "unused parameter" warnings */
 #define IX_UNUSED(x) (void)x
 
-// combine arguments (after expanding arguments)
-#define IX_GLUE(a,b) __IX_GLUE(a,b)
-#define __IX_GLUE(a,b) a ## b
+// Pastes the arguments together after expanding them
+#define IX_GLUE(a, b)                   IX_GLUE_IMPL(a, b)
+#define IX_GLUE_IMPL(a, b)              a ## b
 
-#define IX_CVERIFY(expr, msg) typedef char IX_GLUE (compiler_verify_, msg) [(expr) ? (+1) : (-1)] IX_GCC_UNUSED
-
-#define IX_COMPILER_VERIFY(exp) IX_CVERIFY ((exp), __LINE__)
-
-
-#ifndef IX_FALLTHROUGH
-#  if (defined(__GNUC__) && __GNUC__ >= 7) && !defined(__INTEL_COMPILER)
-#    define IX_FALLTHROUGH() __attribute__((fallthrough))
-#  else
-#    define IX_FALLTHROUGH() (void)0
-#  endif
+// Compile-time assertions; the msg of IX_CVERIFY has to fit into an identifier
+#define IX_CVERIFY(expr, msg) typedef char IX_GLUE(compiler_verify_, msg) [(expr) ? (+1) : (-1)] IX_GCC_UNUSED
+#ifdef IX_HAVE_CXX11
+#  define IX_COMPILER_VERIFY(exp)       static_assert((exp), #exp)
+#else
+#  define IX_COMPILER_VERIFY(exp)       IX_CVERIFY((exp), __LINE__)
 #endif
 
 /* Some classes do not permit copies to be made of an object. These
@@ -348,14 +353,5 @@
 #define IX_DISABLE_COPY(Class) \
     Class(const Class &); \
     Class &operator=(const Class &);
-
-
-#if defined(__GNUC__) || defined(__clang__)
-    #define IX_ALWAYS_INLINE __attribute__((always_inline)) inline
-#elif defined(_MSC_VER)
-    #define IX_ALWAYS_INLINE __forceinline
-#else
-    #define IX_ALWAYS_INLINE inline
-#endif
 
 #endif // IMACRO_H

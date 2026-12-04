@@ -56,6 +56,7 @@ iRtpClientDevice::iRtpClientDevice(iRtpDevice* server, const struct sockaddr_sto
     , m_rxExpectSeq(0)
     , m_rxHave(false)
 {
+    setPeerIdentity(clientAddr);
     iIODevice::open(iIODevice::ReadWrite | iIODevice::Unbuffered);
 }
 
@@ -68,6 +69,7 @@ void iRtpClientDevice::updateClientInfo(const struct sockaddr_storage& clientAdd
 {
     m_clientAddr = clientAddr;
     m_addrKey = iUDPDevice::packAddrKey(clientAddr);
+    setPeerIdentity(clientAddr);
 }
 
 iString iRtpClientDevice::peerAddress(bool withScheme) const

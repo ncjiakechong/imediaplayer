@@ -10,6 +10,7 @@
 #ifndef IINCCONNECTION_H
 #define IINCCONNECTION_H
 
+#include <list>
 #include <map>
 #include <vector>
 #if __cplusplus >= 201103L
@@ -59,6 +60,12 @@ protected:
 /// @brief Represents a client connection on the server side
 /// @details Each connected client has an associated iINCConnection object.
 ///          Server uses this to identify clients and send responses.
+///
+/// @par Threading
+/// Lives on the server's IO thread. sendEvent() and pingpong() may be called from any thread
+/// until clientDisconnected() for this connection has been delivered; the methods marked
+/// "call from IO thread" belong to the IO thread. The channel table is never shared between
+/// threads: it belongs to the IO thread on the server, and to the context's thread on a client.
 class IX_CORE_EXPORT iINCConnection : public iObject
 {
     IX_OBJECT(iINCConnection)
@@ -95,8 +102,18 @@ public:
     /// @param eventName Event name to check
     bool isSubscribed(const iStringView& eventName) const;
 
-    /// Close this connection call from IO thread
+    /// Closes this connection at once without telling the peer, see byebye(); call from IO thread
     void close();
+
+    /// Tells the peer why the connection ends, then closes it; call from IO thread
+    /// @details The peer receives an INC_MSG_BYEBYE with the error code. A stream connection
+    ///          ignores further requests and sends a FIN behind the BYEBYE; it closes once the peer
+    ///          hung up, or after a second, so the BYEBYE is not lost to a connection reset. A
+    ///          datagram connection closes at once.
+    void byebye(xint32 errorCode);
+
+    /// True once byebye() was called; requests arriving after it are ignored
+    bool isClosing() const { return m_closing; }
 
     /// Check if connection is still active
     bool isConnected() const;
@@ -154,11 +171,36 @@ private:
     /// @return Allocated channel instance
     iINCChannel* unregisterChannel(xuint32 channelId);
 
-    /// Find allocated channel by id
-    iINCChannel* findChannel(xuint32 channelId);
+    /// Mode of an allocated channel, or MODE_NONE
+    iINCChannel::Mode channelMode(xuint32 channelId) const;
+
+    /// Number of allocated channels
+    int channelCount() const { return static_cast<int>(m_channels.size()); }
 
     /// Clear all allocated channels
     void clearChannels();
+
+    /// Server side: frames passed to sendBinaryData() from any thread only go out on channels the
+    /// client opened for reading, checked on the IO thread when they are queued
+    void filterOutgoingFrames(bool enable);
+    static bool isReadableChannel(void* connection, xuint32 channelId);
+
+    /// Queues an INC_MSG_BYEBYE without closing, see iINCProtocol::sendByebye()
+    void sendByebye(xint32 errorCode);
+
+    /// What admitCall() makes of a call
+    enum CallAdmission {
+        CALL_ADMITTED,  ///< Hand it to the server
+        CALL_REPEATED,  ///< Repeats the sequence of a call still waiting, whose reply answers it too
+        CALL_REFUSED    ///< limit calls already wait for a reply
+    };
+
+    /// Counts a call handed to the server while limit > 0, which is also what lets it recognize a
+    /// repeated call. A call unanswered for timeout ns no longer counts (<= 0: never). Call from IO thread.
+    CallAdmission admitCall(xuint32 seqNum, int limit, xint64 timeout);
+
+    /// Sends a method reply and settles the call it answers; runs on the IO thread
+    void deliverReply(iINCMessage reply);
 
     /// Set handshake handler (server-side only)
     void setHandshakeHandler(class iINCHandshake* handshake);
@@ -178,22 +220,47 @@ private:
     void onMessageReceived(const iINCMessage& msg);
     void onBinaryDataReceived(xuint32 channelId, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data);
 
+protected:
+    bool event(iEvent* e) IX_OVERRIDE;
+
+private:
     iINCProtocol*           m_protocol;         // Owned protocol instance
     xuint32                 m_connId;           // Unique connection ID
     iString                 m_peerName;
     xuint32                 m_peerProtocol;
     iINCHandshake*          m_handshake;        // Handshake handler (server-side only)
+    int                     m_lingerTimer;      ///< Closes a connection that said BYEBYE once its peer keeps it open too long
+    bool                    m_closing;
 
     // Event subscription patterns
     std::vector<iString>    m_subscriptions;
 
-    // Channel management (server-side)
+    // Channel management
     #if __cplusplus >= 201103L
     typedef std::unordered_map<xuint32, iINCChannel*> ChannelMap;
     #else
     typedef std::map<xuint32, iINCChannel*> ChannelMap;
     #endif
-    ChannelMap m_channels;  ///< channelId -> mode
+    ChannelMap m_channels;  ///< channelId -> channel, owned by one thread (see the class notes)
+
+    /// Calls handed to the server that sendMethodReply() has not answered yet, tracked while a
+    /// limit applies; IO thread only
+    struct PendingCalls
+    {
+        struct Call { xint64 expiry; xuint32 sequence; };
+
+        // Every call gets the same timeout, so arrival order is expiry order
+        typedef std::list<Call> Queue;
+        #if __cplusplus >= 201103L
+        typedef std::unordered_map<xuint32, Queue::iterator> Index;
+        #else
+        typedef std::map<xuint32, Queue::iterator> Index;
+        #endif
+
+        Queue queue;
+        Index index;
+    };
+    PendingCalls            m_pendingCalls;
 
     friend class iINCServer;
     friend class iINCRouter;

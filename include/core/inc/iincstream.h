@@ -37,6 +37,9 @@ namespace iShell {
 /// - Memory pool: 2MB pools with 32 slots × 64KB
 /// - Async write with bytesWritten() signal
 /// - Lock-free binary block transfer
+///
+/// @par Threading
+/// A stream lives on the thread of its iINCContext, which owns the connection's channel table.
 class IX_CORE_EXPORT iINCStream : public iINCChannel
 {
     IX_OBJECT(iINCStream)
@@ -91,15 +94,23 @@ public:
     void detach();
 
     /// Write binary data to stream (delegates to protocol for zero-copy)
-    /// @param data Data to write (uses zero-copy if backed by mempool)
+    /// @param data Data to write; an array from acquireBuffer() is sent without copying
     /// @return Operation for SHM writes; nullptr for successful NOACK copy writes
     /// @note Copy writes are fire-and-forget. SHM writes retain ACK-based block lifetime.
     /// @example
+    ///   iByteArray data = stream->acquireBuffer(frame.size());
+    ///   if (data.isNull()) data = frame;  // no shared memory: sent by copy
+    ///   else memcpy(data.data(), frame.constData(), frame.size());
     ///   auto op = stream->write(0, data);
     ///   if (op) { // SHM path only
     ///       op->setFinishedCallback(onSharedBlockReleased, userData);
     ///   }
     iSharedDataPointer<iINCOperation> write(xint64 pos, const iByteArray& data);
+
+    /// Shared memory from the negotiated pool for write(), or a null array when none is available
+    /// @note Fill it through data() before writing it: it holds the only reference until then, so
+    ///       data() writes the shared block in place. After the write, data() copies it first.
+    iByteArray acquireBuffer(xsizetype size);
 
     /// Acknowledge data unless broadcast marks it as fire-and-forget.
     void ackDataReceived(xuint32 seqNum, bool broadcast, xint32 size);
@@ -114,6 +125,8 @@ public:
     void stateChanged(State previous, State current);
 
     /// Emitted when binary data is received; broadcast=true suppresses ACK.
+    /// @param data May reference the sender's shared memory, which it keeps from returning to the
+    ///        sender's pool while held; it is not NUL-terminated, and changing it copies it first
     void dataReceived(xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data);
 
     /// Emitted on error

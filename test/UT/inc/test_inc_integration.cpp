@@ -5,6 +5,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <chrono>
 #include <core/inc/iincserver.h>
 #include <core/inc/iincserverconfig.h>
 #include <core/inc/iinccontext.h>
@@ -28,7 +29,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 
-#define ILOG_TAG "INCIntegrationTest"
+#define ILOG_TAG "INCIntegration"
 
 using namespace iShell;
 
@@ -796,6 +797,8 @@ public:
         // Configure client with IO thread setting
         iINCContextConfig config;
         config.setEnableIOThread(enableIOThread);
+        // Keep every retry short: the test only checks that the attempts fail
+        config.setMaxReconnectIntervalMs(config.reconnectIntervalMs());
         client->setConfig(config);
 
         // Connect signal to track state changes
@@ -1222,6 +1225,11 @@ public:
         iScopedLock<iMutex> lock(helper->mutex);
         helper->testCompleted = true;
         helper->condition.broadcast();
+    }
+
+    void watchClientDisconnect() {
+        if (client)
+            iObject::connect(client, &iINCContext::disconnected, helper, &TestHelper::onConnectionFailed);
     }
 
     void connectEventSignal() {
@@ -2314,12 +2322,22 @@ TEST_P(INCIntegrationTest, ServerShutdownWithActiveConnections) {
     iThread::msleep(100);  // Let operation start
 
     // Close server
+    {
+        iScopedLock<iMutex> lock(helper->mutex);
+        helper->connectionFailed = false;
+    }
+    iObject::invokeMethod(worker, &INCTestWorker::watchClientDisconnect);
     iObject::invokeMethod(worker, &INCTestWorker::stopServer);
-    iThread::msleep(200);
 
-    // Client should detect disconnection
-    helper->testCompleted = false;
-    EXPECT_TRUE(helper->waitForCondition(3000));
+    // Client should detect disconnection; auto-reconnect then keeps retrying with backoff
+    bool detected = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!detected && std::chrono::steady_clock::now() < deadline) {
+        iThread::msleep(10);
+        iScopedLock<iMutex> lock(helper->mutex);
+        detected = helper->connectionFailed;
+    }
+    EXPECT_TRUE(detected);
     
     // CRITICAL: Wait for operation callback to fire before test ends
     // The operation will fail when connection drops, and callback must complete

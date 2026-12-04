@@ -76,21 +76,19 @@ public:
     iAUpdate();
     ~iAUpdate();
 
-    /* Will return 0, or 1, depending on which copy of the data the caller
-    * should look at */
+    /* Will return 0, or 1, depending on which copy of the data the caller should look at */
     uint readBegin();
     void readEnd();
 
-    /* Will return 0, or 1, depending which copy of the data the caller
-    * should modify */
-    uint writeBegin();
-    void writeEnd();
+    /* Will return 0, or 1, depending which copy of the data the caller should modify */
+    uint writeBegin() IX_ACQUIRE(m_writeLock);
+    void writeEnd() IX_RELEASE(m_writeLock);
 
     /* Will return 0, or 1, depending which copy of the data the caller
     * should modify. Each time called this will return the opposite of
     * the previous writeBegin() / writeSwap() call.
     * Should only be called between writeBegin() and writeEnd() */
-    uint writeSwap();
+    uint writeSwap() IX_REQUIRES(m_writeLock);
 
 private:
     bool m_swapped;

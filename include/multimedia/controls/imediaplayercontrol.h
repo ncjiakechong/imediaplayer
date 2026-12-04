@@ -63,7 +63,7 @@ public:
     virtual void stop() = 0;
 
 public: // signal
-    void mediaChanged(const iUrl& content);
+    void mediaChanged(iUrl content);
     void durationChanged(xint64 duration);
     void positionChanged(xint64 position);
     void stateChanged(iMediaPlayer::State newState);
@@ -74,7 +74,7 @@ public: // signal
     void videoAvailableChanged(bool videoAvailable);
     void bufferStatusChanged(int percentFilled);
     void seekableChanged(bool seekable);
-    void availablePlaybackRangesChanged(const iMediaTimeRange &ranges);
+    void availablePlaybackRangesChanged(iMediaTimeRange ranges);
     void playbackRateChanged(xreal rate);
     void error(int errorNum, iString errorString);
 

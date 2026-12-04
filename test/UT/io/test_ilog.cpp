@@ -4,11 +4,22 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
 #include <core/io/ilog.h>
 #include <core/utils/istring.h>
 #include <core/utils/ibytearray.h>
 
 using namespace iShell;
+
+// The rate limit iLogger documents as its default; tests that change the limit restore it
+static const int DEFAULT_RATE_INTERVAL_MS = 5000;
+static const int DEFAULT_RATE_BURST = 50;
 
 // Test fixture for logging tests
 class LoggerTest : public ::testing::Test {
@@ -19,9 +30,12 @@ protected:
         last_level = ILOG_DEBUG;
         last_tag = "";
         filter_calls = 0;
+        // These tests expect every line they log, however many the suite logs per tag
+        iLogger::setRateLimit(0, 0);
     }
 
     void TearDown() override {
+        iLogger::setRateLimit(DEFAULT_RATE_INTERVAL_MS, DEFAULT_RATE_BURST);
         // Restore default target
         iLogTarget default_target = {0};
         iLogger::setDefaultTarget(default_target);
@@ -367,4 +381,189 @@ TEST_F(LoggerTest, StreamMiscTypes) {
     logger << std::u16string(u"su16");          // std::u16string
     logger << std::u32string(U"su32");          // std::u32string
     SUCCEED();
+}
+
+// Rate limit: the limit set in SetUp starts every budget afresh, and each test logs under tags of
+// its own, so the drops of other tests reported meanwhile are never counted as its own
+class LogRateLimitTest : public ::testing::Test {
+protected:
+    struct Line {
+        std::string tag;
+        iLogLevel level;
+        std::string message;
+    };
+
+    void SetUp() override {
+        lines().clear();
+        iLogTarget target = {nullptr, &threshold, &filter, &meta, &data};
+        previous_target = iLogger::setDefaultTarget(target);
+        iLogger::setRateLimit(100, 3);
+    }
+
+    void TearDown() override {
+        iLogger::setRateLimit(DEFAULT_RATE_INTERVAL_MS, DEFAULT_RATE_BURST);
+        iLogger::setDefaultTarget(previous_target);
+    }
+
+    static std::vector<Line>& lines() { static std::vector<Line> captured; return captured; }
+    static std::mutex& lock() { static std::mutex mutex; return mutex; }
+
+    static void threshold(void*, const char*, bool) {}
+    static bool filter(void*, const char*, iLogLevel) { return true; }
+    static void capture(const char* tag, iLogLevel level, const std::string& message) {
+        if (!tag || (0 != std::strncmp(tag, "RL_", 3)))
+            return;
+        std::lock_guard<std::mutex> guard(lock());
+        Line line = {tag, level, message};
+        lines().push_back(line);
+    }
+    static void meta(void*, const char* tag, iLogLevel level, const char*, const char*, int, const char* msg, int size) {
+        capture(tag, level, std::string(msg, size));
+    }
+    static void data(void*, const char* tag, iLogLevel level, const char*, const char*, int, const void*, int) {
+        capture(tag, level, "binary");
+    }
+
+    /// Lines of the tag whose message starts with prefix
+    static int count(const char* tag, const char* prefix) {
+        std::lock_guard<std::mutex> guard(lock());
+        int matches = 0;
+        for (size_t i = 0; i < lines().size(); ++i)
+            if ((lines()[i].tag == tag) && (0 == lines()[i].message.compare(0, std::strlen(prefix), prefix)))
+                ++matches;
+        return matches;
+    }
+
+    static std::vector<Line> linesOf(const char* tag) {
+        std::lock_guard<std::mutex> guard(lock());
+        std::vector<Line> matches;
+        for (size_t i = 0; i < lines().size(); ++i)
+            if (lines()[i].tag == tag)
+                matches.push_back(lines()[i]);
+        return matches;
+    }
+
+    iLogTarget previous_target;
+};
+
+TEST_F(LogRateLimitTest, DropsLinesOverTheBudgetAndReportsThemBeforeTheNextOne) {
+    for (int i = 0; i < 10; ++i)
+        iLogMeta("RL_BUDGET", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "line ", i);
+    EXPECT_EQ(3, count("RL_BUDGET", "line "));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    iLogMeta("RL_BUDGET", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "after");
+    const std::vector<Line> budget = linesOf("RL_BUDGET");
+    ASSERT_EQ(5u, budget.size());
+    EXPECT_EQ("Suppressed 7 lines over the limit of 3 per 100 ms", budget[3].message);
+    EXPECT_EQ(ILOG_WARN, budget[3].level);
+    EXPECT_EQ("after", budget[4].message);
+}
+
+TEST_F(LogRateLimitTest, LevelsOfATagShareItsBudget) {
+    for (int i = 0; i < 3; ++i)
+        iLogMeta("RL_SHARED", ILOG_DEBUG, __FILE__, __FUNCTION__, __LINE__, "debug ", i);
+    iLogMeta("RL_SHARED", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "info");
+    iLogMeta("RL_SHARED", ILOG_NOTICE, __FILE__, __FUNCTION__, __LINE__, "notice");
+    iLogMeta("RL_CALM", ILOG_DEBUG, __FILE__, __FUNCTION__, __LINE__, "calm");
+    EXPECT_EQ(3, count("RL_SHARED", "debug "));
+    EXPECT_EQ(0, count("RL_SHARED", "info"));
+    EXPECT_EQ(0, count("RL_SHARED", "notice"));
+    EXPECT_EQ(1, count("RL_CALM", "calm"));
+}
+
+TEST_F(LogRateLimitTest, WarningsAndErrorsAlwaysGoOutButSpendTheBudget) {
+    iLogMeta("RL_SEVERE", ILOG_WARN, __FILE__, __FUNCTION__, __LINE__, "warn early");
+    iLogMeta("RL_SEVERE", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "info early");
+    for (int i = 0; i < 5; ++i) {
+        iLogMeta("RL_SEVERE", ILOG_WARN, __FILE__, __FUNCTION__, __LINE__, "warn ", i);
+        iLogMeta("RL_SEVERE", ILOG_ERROR, __FILE__, __FUNCTION__, __LINE__, "error ", i);
+    }
+    iLogMeta("RL_SEVERE", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "info late");
+    iLogMeta("RL_SEVERE", ILOG_DEBUG, __FILE__, __FUNCTION__, __LINE__, "debug late");
+    EXPECT_EQ(6, count("RL_SEVERE", "warn "));
+    EXPECT_EQ(5, count("RL_SEVERE", "error "));
+    EXPECT_EQ(1, count("RL_SEVERE", "info early"));
+    EXPECT_EQ(0, count("RL_SEVERE", "info late"));
+    EXPECT_EQ(0, count("RL_SEVERE", "debug late"));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    iLogMeta("RL_SEVERE", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "info next");
+    EXPECT_EQ(1, count("RL_SEVERE", "Suppressed 2 lines over the limit of 3 per 100 ms"));
+    EXPECT_EQ(1, count("RL_SEVERE", "info next"));
+}
+
+TEST_F(LogRateLimitTest, WarningsAndErrorsOpenNoBudgetOfTheirOwn) {
+    // A budget lasts as long as the process, so every run needs a tag that has none yet
+    static int run = 0;
+    const std::string tag = "RL_FRESH_" + std::to_string(++run);
+    for (int i = 0; i < 5; ++i)
+        iLogMeta(tag.c_str(), (i & 1) ? ILOG_ERROR : ILOG_WARN, __FILE__, __FUNCTION__, __LINE__, "severe ", i);
+    for (int i = 0; i < 3; ++i)
+        iLogMeta(tag.c_str(), ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "info ", i);
+    EXPECT_EQ(5, count(tag.c_str(), "severe "));
+    EXPECT_EQ(3, count(tag.c_str(), "info "));
+}
+
+TEST_F(LogRateLimitTest, TagsAreMatchedByTheirText) {
+    const char first[] = "RL_TEXT";
+    const char second[] = "RL_TEXT";
+    for (int i = 0; i < 2; ++i)
+        iLogMeta(first, ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "first");
+    for (int i = 0; i < 2; ++i)
+        iLogMeta(second, ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "second");
+    EXPECT_EQ(3, count("RL_TEXT", "first") + count("RL_TEXT", "second"));
+}
+
+TEST_F(LogRateLimitTest, AnyLaterLineReportsATagThatWentQuiet) {
+    for (int i = 0; i < 5; ++i)
+        iLogMeta("RL_QUIET", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "burst ", i);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((0 == count("RL_QUIET", "Suppressed")) && (std::chrono::steady_clock::now() < deadline)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        iLogMeta("RL_LATER", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "later");
+    }
+    EXPECT_EQ(1, count("RL_QUIET", "Suppressed 2 lines"));
+}
+
+TEST_F(LogRateLimitTest, FormattedAndBinaryLinesCountToo) {
+    iLogger::asprintf("RL_FORMS", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "%s", "formatted");
+    iLogger::binaryData("RL_FORMS", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "\x01\x02", 2);
+    iLogMeta("RL_FORMS", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "streamed");
+    iLogger::asprintf("RL_FORMS", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "%s", "formatted");
+    iLogger::binaryData("RL_FORMS", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "\x01\x02", 2);
+    EXPECT_EQ(1, count("RL_FORMS", "formatted"));
+    EXPECT_EQ(1, count("RL_FORMS", "binary"));
+    EXPECT_EQ(1, count("RL_FORMS", "streamed"));
+}
+
+TEST_F(LogRateLimitTest, TurningItOffReportsTheDropsAndLetsEverythingThrough) {
+    for (int i = 0; i < 5; ++i)
+        iLogMeta("RL_OFF", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "limited ", i);
+
+    iLogger::setRateLimit(0, 0);
+    EXPECT_EQ(1, count("RL_OFF", "Suppressed 2 lines over the limit of 3 per 100 ms"));
+
+    for (int i = 0; i < 20; ++i)
+        iLogMeta("RL_OFF", ILOG_INFO, __FILE__, __FUNCTION__, __LINE__, "free ", i);
+    EXPECT_EQ(20, count("RL_OFF", "free "));
+}
+
+TEST_F(LogRateLimitTest, ThreadsSharingATagStayWithinItsBudget) {
+    iLogger::setRateLimit(60000, 50);
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.push_back(std::thread([] {
+            for (int i = 0; i < 200; ++i)
+                iLogMeta("RL_THREADS", ILOG_DEBUG, __FILE__, __FUNCTION__, __LINE__, "line");
+        }));
+    }
+    for (size_t t = 0; t < threads.size(); ++t)
+        threads[t].join();
+    EXPECT_EQ(50, count("RL_THREADS", "line"));
+
+    iLogger::setRateLimit(0, 0);
+    EXPECT_EQ(1, count("RL_THREADS", "Suppressed 1550 lines"));
 }

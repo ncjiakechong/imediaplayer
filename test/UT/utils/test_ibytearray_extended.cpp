@@ -15,7 +15,7 @@ using namespace iShell;
 
 namespace {
 
-// Wraps a pool block the way iINCServer::acquireBuffer() callers do.
+// Wraps a pool block the way iINCProtocol::acquireBuffer() does.
 iByteArray poolBackedArray(iMemPool* pool, const char* text)
 {
     const xsizetype size = xsizetype(strlen(text));

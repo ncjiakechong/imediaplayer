@@ -64,6 +64,7 @@ set(INC_TEST_SOURCES
     inc/test_irtpdevice.cpp
     inc/test_iudpclientdevice.cpp
     inc/test_iincrouter.cpp
+    inc/test_inc_admission.cpp
 )
 
 set(IO_TEST_SOURCES

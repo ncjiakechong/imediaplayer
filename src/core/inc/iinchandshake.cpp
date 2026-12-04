@@ -62,7 +62,8 @@ bool iINCHandshake::deserializeHandshakeData(const iByteArray& bytes, iINCHandsh
         || !tags.getString(data.nodeName)
         || !tags.getString(data.nodeId)
         || !tags.getUint32(data.capabilities)) {
-        ilog_error(ILOG_TAG, "Failed to deserialize handshake");
+        // The caller reports the failed handshake
+        ilog_debug("Failed to deserialize handshake");
         return false;
     }
 
@@ -86,6 +87,7 @@ bool iINCHandshake::deserializeHandshakeData(const iByteArray& bytes, iINCHandsh
 iINCHandshake::iINCHandshake(Role role)
     : m_role(role)
     , m_state(STATE_IDLE)
+    , m_errorCode(0)
     , m_contextConfig(IX_NULLPTR)
     , m_serverConfig(IX_NULLPTR)
 {
@@ -199,6 +201,7 @@ iByteArray iINCHandshake::processHandshake(const iByteArray& data)
     if (!deserializeHandshakeData(data, m_remoteData)) {
         m_state = STATE_FAILED;
         m_errorMessage = "Invalid handshake data format";
+        m_errorCode = INC_ERROR_INVALID_MESSAGE;
         // Error: handshake failed
         return iByteArray();
     }
@@ -208,6 +211,7 @@ iByteArray iINCHandshake::processHandshake(const iByteArray& data)
     if (!validateRemoteData()) {
         m_state = STATE_FAILED;
         // Error message set by validateRemoteData()
+        if (!m_errorCode) m_errorCode = INC_ERROR_HANDSHAKE_FAILED;
         return iByteArray();
     }
 
@@ -217,6 +221,14 @@ iByteArray iINCHandshake::processHandshake(const iByteArray& data)
     }
 
     // Server: received client handshake, send response
+    return serializeHandshakeData(m_localData);
+}
+
+iByteArray iINCHandshake::response() const
+{
+    if ((ROLE_SERVER != m_role) || (STATE_COMPLETED != m_state))
+        return iByteArray();
+
     return serializeHandshakeData(m_localData);
 }
 
@@ -230,6 +242,7 @@ bool iINCHandshake::validateRemoteData()
 
         if (serverVersion < m_contextConfig->protocolVersionMin()
             || serverVersion > m_contextConfig->protocolVersionMax()) {
+            m_errorCode = INC_ERROR_PROTOCOL_MISMATCH;
             m_errorMessage = iString::asprintf(
                 "Incompatible server protocol version: server=%u, acceptable range=[%u, %u]",
                 serverVersion,
@@ -241,6 +254,7 @@ bool iINCHandshake::validateRemoteData()
         // Check encryption requirement
         if (m_contextConfig->encryptionMethod() != iINCContextConfig::NoEncryption) {
             if (!m_remoteData.hasCapability(iINCHandshakeData::CAP_ENCRYPTION)) {
+                m_errorCode = INC_ERROR_HANDSHAKE_FAILED;
                 m_errorMessage = "Server does not support required encryption";
                 return false;
             }
@@ -258,6 +272,7 @@ bool iINCHandshake::validateRemoteData()
         switch (m_serverConfig->versionPolicy()) {
         case iINCServerConfig::Strict:
             if (clientVersion != m_serverConfig->protocolVersionCurrent()) {
+                m_errorCode = INC_ERROR_PROTOCOL_MISMATCH;
                 m_errorMessage = iString::asprintf(
                     "Strict version policy: client=%u, required=%u",
                     clientVersion,
@@ -269,6 +284,7 @@ bool iINCHandshake::validateRemoteData()
         case iINCServerConfig::Compatible:
             if (clientVersion < m_serverConfig->protocolVersionMin() ||
                 clientVersion > m_serverConfig->protocolVersionMax()) {
+                m_errorCode = INC_ERROR_PROTOCOL_MISMATCH;
                 m_errorMessage = iString::asprintf(
                     "Incompatible client protocol version: client=%u, acceptable range=[%u, %u]",
                     clientVersion,
@@ -281,8 +297,8 @@ bool iINCHandshake::validateRemoteData()
         case iINCServerConfig::Permissive:
             if (clientVersion < m_serverConfig->protocolVersionMin() ||
                 clientVersion > m_serverConfig->protocolVersionMax()) {
-                ilog_warn(ILOG_TAG, "Client version", clientVersion,
-                          "outside acceptable range, allowing anyway (permissive policy)");
+                ilog_notice("Client version ", clientVersion,
+                            " outside acceptable range, allowing anyway (permissive policy)");
             }
             break;
         }
@@ -291,6 +307,7 @@ bool iINCHandshake::validateRemoteData()
         switch (m_serverConfig->encryptionRequirement()) {
         case iINCServerConfig::Required:
             if (!m_remoteData.hasCapability(iINCHandshakeData::CAP_ENCRYPTION)) {
+                m_errorCode = INC_ERROR_HANDSHAKE_FAILED;
                 m_errorMessage = "Client does not support required encryption";
                 return false;
             }
@@ -298,7 +315,7 @@ bool iINCHandshake::validateRemoteData()
 
         case iINCServerConfig::Preferred:
             if (!m_remoteData.hasCapability(iINCHandshakeData::CAP_ENCRYPTION)) {
-                ilog_warn(ILOG_TAG, "Client does not support encryption, falling back to plain connection");
+                ilog_notice("Client does not support encryption, falling back to plain connection");
             }
             break;
 
@@ -312,6 +329,7 @@ bool iINCHandshake::validateRemoteData()
 
     // No configuration provided, use legacy compatibility check
     if (!isCompatible(m_localData.protocolVersion, m_remoteData.protocolVersion)) {
+        m_errorCode = INC_ERROR_PROTOCOL_MISMATCH;
         m_errorMessage = iString::asprintf("Incompatible protocol version: local=%u, remote=%u",
                                             m_localData.protocolVersion,
                                             m_remoteData.protocolVersion);

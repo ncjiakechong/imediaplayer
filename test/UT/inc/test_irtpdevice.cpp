@@ -2,6 +2,7 @@
 #include <core/inc/irtpdevice.h>
 #include <core/inc/irtpclientdevice.h>
 #include <core/inc/iudpdevice.h>
+#include <core/inc/iincerror.h>
 #include <core/inc/iincmessage.h>
 #include <core/inc/irtp.h>
 #include <core/kernel/ieventdispatcher.h>
@@ -336,5 +337,87 @@ TEST(DatagramCallbackRegression, MessageCallbackCanDeleteDevice)
         EXPECT_EQ(1, receiver.received);
         delete receiver.device;
         ::close(peer);
+    }
+}
+
+TEST(DatagramListenerRegression, ClosingLeavesRtpPeersToTheirOwner)
+{
+    iRtpDevice server(iINCDevice::ROLE_SERVER);
+    ASSERT_EQ(0, server.bindOn(iString("127.0.0.1"), 0));
+    ASSERT_TRUE(server.startEventMonitoring(iEventDispatcher::instance()));
+    iObject observer;
+    iINCDevice* peer = nullptr;
+    bool deleted = false;
+    std::vector<xint32> errors;
+    ASSERT_TRUE(iObject::connect(&server, &iINCDevice::newConnection, &observer, [&](iINCDevice* device) {
+        peer = device;
+        iObject::connect(device, &iObject::destroyed, &observer, [&](iObject*) { deleted = true; });
+        iObject::connect(device, &iINCDevice::errorOccurred, &observer, [&](xint32 error) { errors.push_back(error); });
+    }));
+
+    iRtpDevice client(iINCDevice::ROLE_CLIENT);
+    ASSERT_EQ(0, client.connectToHost(iString("127.0.0.1"), server.localPort()));
+    ASSERT_GT(client.writeMessage(iINCMessage(INC_MSG_PING, 0, 1), 0), 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!peer && (std::chrono::steady_clock::now() < deadline))
+        iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+    ASSERT_NE(nullptr, peer);
+
+    // Its owner learns that the socket is gone, as from a failed stream, and still owns the peer
+    server.close();
+    EXPECT_FALSE(deleted);
+    EXPECT_EQ(std::vector<xint32>(1, static_cast<xint32>(INC_ERROR_DISCONNECTED)), errors);
+    if (!deleted) {
+        EXPECT_FALSE(peer->isOpen());
+        delete peer;
+    }
+}
+
+TEST(DatagramListenerRegression, NewPeerIsAnnouncedOnlyWithItsHandshake)
+{
+    for (int rtp = 0; rtp < 2; ++rtp) {
+        SCOPED_TRACE(rtp);
+        std::unique_ptr<iINCDevice> server(rtp
+            ? static_cast<iINCDevice*>(new iRtpDevice(iINCDevice::ROLE_SERVER))
+            : static_cast<iINCDevice*>(new iUDPDevice(iINCDevice::ROLE_SERVER)));
+        std::unique_ptr<iINCDevice> client(rtp
+            ? static_cast<iINCDevice*>(new iRtpDevice(iINCDevice::ROLE_CLIENT))
+            : static_cast<iINCDevice*>(new iUDPDevice(iINCDevice::ROLE_CLIENT)));
+        if (rtp) {
+            iRtpDevice* listener = static_cast<iRtpDevice*>(server.get());
+            ASSERT_EQ(0, listener->bindOn(iString("127.0.0.1"), 0));
+            ASSERT_EQ(0, static_cast<iRtpDevice*>(client.get())->connectToHost(iString("127.0.0.1"), listener->localPort()));
+        } else {
+            iUDPDevice* listener = static_cast<iUDPDevice*>(server.get());
+            ASSERT_EQ(0, listener->bindOn(iString("127.0.0.1"), 0));
+            ASSERT_EQ(0, static_cast<iUDPDevice*>(client.get())->connectToHost(iString("127.0.0.1"), listener->localPort()));
+        }
+        server->setHandshakeRequired(true);
+        ASSERT_TRUE(server->startEventMonitoring(iEventDispatcher::instance()));
+
+        iObject observer;
+        std::unique_ptr<iINCDevice> peer;
+        std::vector<int> received;
+        ASSERT_TRUE(iObject::connect(server.get(), &iINCDevice::newConnection, &observer, [&](iINCDevice* device) {
+            peer.reset(device);
+            iObject::connect(device, &iINCDevice::messageReceived, &observer,
+                             [&](iINCMessage message) { received.push_back(message.type()); });
+        }));
+
+        // A source that does not open with a handshake is no peer at all
+        ASSERT_GT(client->writeMessage(iINCMessage(INC_MSG_PING, 0, 1), 0), 0);
+        const auto settled = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (std::chrono::steady_clock::now() < settled)
+            iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+        EXPECT_EQ(nullptr, peer.get());
+        EXPECT_EQ(1u, server->rejectedDatagrams());
+
+        // Its handshake opens the peer, which receives it as its first message
+        ASSERT_GT(client->writeMessage(iINCMessage(INC_MSG_HANDSHAKE, 0, 2), 0), 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (received.empty() && (std::chrono::steady_clock::now() < deadline))
+            iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+        ASSERT_NE(nullptr, peer.get());
+        EXPECT_EQ(std::vector<int>(1, INC_MSG_HANDSHAKE), received);
     }
 }

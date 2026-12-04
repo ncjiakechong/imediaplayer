@@ -81,6 +81,12 @@ TEST_F(INCErrorTest, InvalidErrorCode) {
     EXPECT_STREQ("Unknown error", str);
 }
 
+// A peer may send any int32, including codes no iINCError can hold
+TEST_F(INCErrorTest, CodeOutsideTheEnumRange) {
+    EXPECT_STREQ("Unknown error", iINCErrorString(-1));
+    EXPECT_STREQ("Unknown error", iINCErrorString(0x7FFFFFFF));
+}
+
 // Test that all strings are non-null and non-empty
 TEST_F(INCErrorTest, AllStringsValid) {
     iINCError errors[] = {

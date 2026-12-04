@@ -2320,6 +2320,58 @@ TEST_F(ObjectExtendedTest, ChildSignalsDoNotReachParentBeingDestroyed) {
     EXPECT_EQ(1, observed);
 }
 
+TEST_F(ObjectExtendedTest, ChildRemovedHandlerCanReparentChild) {
+    class Reparenter : public iObject {
+    public:
+        iObject* target = IX_NULLPTR;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::ChildRemoved && target) {
+                iObject* to = target;
+                target = IX_NULLPTR;
+                static_cast<iChildEvent*>(e)->child()->setParent(to);
+            }
+            return iObject::event(e);
+        }
+    };
+
+    Reparenter oldParent;
+    iObject chosen;
+    iObject requested;
+    iObject* child = new iObject(&oldParent);
+    oldParent.target = &chosen;
+    child->setParent(&requested);
+    // The handler's choice wins and the child is listed exactly once.
+    EXPECT_TRUE(oldParent.children().empty());
+    EXPECT_TRUE(requested.children().empty());
+    ASSERT_EQ(1u, chosen.children().size());
+    EXPECT_EQ(child, chosen.children().front());
+
+    iObject* sibling = new iObject(&oldParent);
+    oldParent.target = &requested;
+    sibling->setParent(&requested);
+    EXPECT_TRUE(oldParent.children().empty());
+    ASSERT_EQ(1u, requested.children().size());
+    EXPECT_EQ(sibling, requested.children().front());
+}
+
+TEST_F(ObjectExtendedTest, CrossThreadSetParentKeepsCurrentParent) {
+    iObject parent;
+    iObject* child = new iObject(&parent);
+    iObject* foreign = new iObject;
+    iThread worker;
+    worker.start();
+    ASSERT_TRUE(foreign->moveToThread(&worker));
+
+    child->setParent(foreign);
+    EXPECT_EQ(iObject::iObjectList(1, child), parent.children());
+    EXPECT_TRUE(foreign->children().empty());
+
+    worker.exit();
+    worker.wait();
+    EXPECT_TRUE(foreign->moveToThread(iThread::currentThread()));
+    delete foreign;
+}
+
 /**
  * Test: blockSignals doesn't affect existing emissions
  */

@@ -89,6 +89,8 @@ public:
 
     bool isLocal() const IX_OVERRIDE { return true; }
 
+    void shutdownWrite() IX_OVERRIDE;
+
     /// Write message implementation
     xint64 writeMessage(const iINCMessage& msg, xint64 offset) IX_OVERRIDE;
 

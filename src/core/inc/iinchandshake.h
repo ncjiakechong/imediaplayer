@@ -121,6 +121,13 @@ public:
     /// Get error message if handshake failed
     iString errorMessage() const { return m_errorMessage; }
 
+    /// Why the handshake failed: INC_ERROR_INVALID_MESSAGE, INC_ERROR_PROTOCOL_MISMATCH or INC_ERROR_HANDSHAKE_FAILED
+    xint32 errorCode() const { return m_errorCode; }
+
+    /// The server's answer to the handshake it completed, for a client that repeats its handshake
+    /// because the first answer was lost; empty otherwise
+    iByteArray response() const;
+
     /// Get negotiated capabilities (intersection of local and remote)
     xuint32 negotiatedCapabilities() const;
 
@@ -141,6 +148,7 @@ private:
     iINCHandshakeData   m_localData;
     iINCHandshakeData   m_remoteData;
     iString             m_errorMessage;
+    xint32              m_errorCode;
 
     // Configuration (not owned)
     const iINCContextConfig* m_contextConfig;

@@ -39,6 +39,7 @@ iUDPClientDevice::iUDPClientDevice(iUDPDevice* serverDevice, const struct sockad
     , m_addrKey(iUDPDevice::packAddrKey(clientAddr))
     , m_monitorEvents(0)
 {
+    setPeerIdentity(clientAddr);
     // Mark as open (virtual device is always "open" while referenced)
     iIODevice::open(iIODevice::ReadWrite | iIODevice::Unbuffered);
 }
@@ -47,6 +48,7 @@ void iUDPClientDevice::updateClientInfo(const struct sockaddr_storage& clientAdd
 {
     m_clientAddr = clientAddr;
     m_addrKey = iUDPDevice::packAddrKey(clientAddr);
+    setPeerIdentity(clientAddr);
 }
 
 iUDPClientDevice::~iUDPClientDevice()

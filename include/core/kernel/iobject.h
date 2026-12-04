@@ -70,6 +70,10 @@ struct ExternalRefCountData;
  *   remain alive until the direct call returns
  * - blockSignals() suppresses emission, but the destructor clears it so that
  *   destroyed() is always delivered
+ * - A slot, event handler or callback releases the emitter, or anything that owns it,
+ *   only through deleteLater()
+ * - Code that continues after emitting or calling out re-finds container entries by key;
+ *   iterators and raw pointers taken before the call may be stale
  */
 class IX_CORE_EXPORT iObject
 {

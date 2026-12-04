@@ -113,6 +113,17 @@ TEST_F(MemBlockQueueTest, PeekReservedOutputClearsStorageForHole) {
     EXPECT_EQ(0, queue.getReadIndex());
 }
 
+TEST_F(MemBlockQueueTest, CountsMoreThan256Blocks) {
+    iMemBlockQueue queue(iLatin1StringView("many-blocks"), 0, 4096, 4096,
+                         1, 0, 1, 0, nullptr);
+    for (int index = 0; index < 300; ++index)
+        ASSERT_EQ(1, queue.push(iByteArray(1, 'x')));
+    EXPECT_EQ(300u, queue.getNBlocks());
+    EXPECT_EQ(300, queue.drop(300));
+    EXPECT_EQ(0u, queue.getNBlocks());
+    EXPECT_TRUE(queue.isEmpty());
+}
+
 TEST_F(MemBlockQueueTest, BasicConstruction) {
     iMemBlockQueue* queue = createQueue();
     EXPECT_EQ(queue->length(), 0);
@@ -187,6 +198,21 @@ TEST_F(MemBlockQueueTest, SeekOperation) {
     EXPECT_TRUE(queue->length() >= 0);
 
     delete queue;
+}
+
+TEST_F(MemBlockQueueTest, OverwriteInsideChunkKeepsItsTail) {
+    iMemBlockQueue queue(iLatin1StringView("overwrite-inside"), 0, 1024, 1024,
+                         1, 0, 1, 0, nullptr);
+    ASSERT_GT(queue.push(iByteArray("abcdefgh")), 0);
+    queue.seek(2, iMemBlockQueue::SEEK_ABSOLUTE, false);
+    ASSERT_GT(queue.push(iByteArray("XY")), 0);
+
+    iByteArray content;
+    EXPECT_EQ(0, queue.peekIterator([](const iByteArray& chunk, xint64, xint64, void* userdata) {
+        static_cast<iByteArray*>(userdata)->append(chunk);
+        return true;
+    }, &content));
+    EXPECT_EQ(iByteArray("abXYefgh"), content);
 }
 
 // Test 6: Flush read operation

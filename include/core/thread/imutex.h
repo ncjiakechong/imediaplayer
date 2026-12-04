@@ -16,7 +16,7 @@ namespace iShell {
 
 class iMutexImpl;
 
-class IX_CORE_EXPORT iMutex
+class IX_CORE_EXPORT IX_CAPABILITY("mutex") iMutex
     /// A iMutex (mutual exclusion) is a synchronization
     /// mechanism used to control access to a shared resource
     /// in a concurrent (multithreaded) scenario.
@@ -36,7 +36,7 @@ public:
     ~iMutex();
         /// destroys the iMutex.
 
-    int lock();
+    int lock() IX_ACQUIRE();
         /// Locks the mutex. Blocks up to the given number of milliseconds
         /// if the mutex is held by another thread. Throws a TimeoutException
         /// if the mutex can not be locked within the given timeout.
@@ -54,7 +54,7 @@ public:
         /// implemented using a loop calling (the equivalent of) tryLock() and Thread::sleep().
         /// On POSIX platforms that support pthread_mutex_timedlock(), this is used.
 
-    int unlock();
+    int unlock() IX_RELEASE();
         /// Unlocks the mutex so that it can be acquired by
         /// other threads.
 

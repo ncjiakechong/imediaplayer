@@ -279,9 +279,6 @@ void iGstreamerPlayerSession::loadFromStream(const iUrl &url, iIODevice *appSrcS
     m_appSrc->setStream(appSrcStream);
 
     if (!parsePipeline() && m_playbin) {
-        m_tags.clear();
-        IEMIT tagsChanged();
-
         g_object_set(G_OBJECT(m_playbin), "uri", "appsrc://", IX_NULLPTR);
 
         if (!m_streamTypes.empty()) {
@@ -306,9 +303,6 @@ void iGstreamerPlayerSession::loadFromUri(const iUrl& url)
     }
 
     if (!parsePipeline() && m_playbin) {
-        m_tags.clear();
-        IEMIT tagsChanged();
-
         g_object_set(G_OBJECT(m_playbin), "uri", m_request.toEncoded().constData(), IX_NULLPTR);
 
         if (!m_streamTypes.empty()) {
@@ -1098,20 +1092,7 @@ bool iGstreamerPlayerSession::processBusMessage(const iGstreamerMessage &message
 {
     GstMessage* gm = message.rawMessage();
     if (gm) {
-        //tag message comes from elements inside playbin, not from playbin itself
-        if (GST_MESSAGE_TYPE(gm) == GST_MESSAGE_TAG) {
-            GstTagList *tag_list;
-            gst_message_parse_tag(gm, &tag_list);
-
-            std::multimap<iByteArray, iVariant> newTags = iGstUtils::gstTagListToMap(tag_list);
-            std::multimap<iByteArray, iVariant>::const_iterator it = newTags.begin();
-            for ( ; it != newTags.end(); ++it)
-                m_tags.insert(std::pair<iByteArray, iVariant>(it->first, it->second)); // overwrite existing tags
-
-            gst_tag_list_free(tag_list);
-
-            IEMIT tagsChanged();
-        } else if (GST_MESSAGE_TYPE(gm) == GST_MESSAGE_DURATION) {
+        if (GST_MESSAGE_TYPE(gm) == GST_MESSAGE_DURATION) {
             updateDuration();
         }
 
@@ -1168,7 +1149,6 @@ bool iGstreamerPlayerSession::processBusMessage(const iGstreamerMessage &message
                             }
 
                             getStreamsInfo();
-                            updateVideoResolutionTag();
 
                             //gstreamer doesn't give a reliable indication the duration
                             //information is ready, GST_MESSAGE_DURATION is not sent by most elements
@@ -1477,57 +1457,6 @@ void iGstreamerPlayerSession::getStreamsInfo()
         IEMIT streamsChanged();
 }
 
-void iGstreamerPlayerSession::updateVideoResolutionTag()
-{
-    if (!m_videoIdentity)
-        return;
-
-    ilog_verbose("enter");
-
-    iSize size;
-    iSize aspectRatio;
-    GstPad *pad = gst_element_get_static_pad(m_videoIdentity, "src");
-    GstCaps *caps = ix_gst_pad_get_current_caps(pad);
-
-    if (caps) {
-        const GstStructure *structure = gst_caps_get_structure(caps, 0);
-        gst_structure_get_int(structure, "width", &size.rwidth());
-        gst_structure_get_int(structure, "height", &size.rheight());
-
-        gint aspectNum = 0;
-        gint aspectDenum = 0;
-        if (!size.isEmpty() && gst_structure_get_fraction(
-                    structure, "pixel-aspect-ratio", &aspectNum, &aspectDenum)) {
-            if (aspectDenum > 0)
-                aspectRatio = iSize(aspectNum, aspectDenum);
-        }
-        gst_caps_unref(caps);
-    }
-
-    gst_object_unref(GST_OBJECT(pad));
-
-    iSize currentSize = m_tags.find("resolution")->second.value<iSize>();
-    iSize currentAspectRatio = m_tags.find("pixel-aspect-ratio")->second.value<iSize>();
-
-    if (currentSize != size || currentAspectRatio != aspectRatio) {
-        if (aspectRatio.isEmpty()) {
-           std::multimap<iByteArray, iVariant>::iterator it = m_tags.find("pixel-aspect-ratio");
-           m_tags.erase(it);
-        }
-
-        if (size.isEmpty()) {
-            std::multimap<iByteArray, iVariant>::iterator it = m_tags.find("resolution");
-            m_tags.erase(it);
-        } else {
-            m_tags.insert(std::pair<iByteArray, iVariant>("resolution", iVariant(size)));
-            if (!aspectRatio.isEmpty())
-                m_tags.insert(std::pair<iByteArray, iVariant>("pixel-aspect-ratio", iVariant(aspectRatio)));
-        }
-
-        IEMIT tagsChanged();
-    }
-}
-
 void iGstreamerPlayerSession::updateDuration()
 {
     gint64 gstDuration = 0;
@@ -1778,9 +1707,9 @@ void iGstreamerPlayerSession::handleElementAdded(GstBin *bin, GstElement *elemen
     gchar *elementName = gst_element_get_name(element);
 
     if (g_str_has_prefix(elementName, "capsfilter")) {
+        GstCaps *filter_caps = IX_NULLPTR;
+        g_object_get (G_OBJECT (element), "caps", &filter_caps, IX_NULLPTR);
         do {
-            GstCaps *filter_caps = IX_NULLPTR;
-            g_object_get (G_OBJECT (element), "caps", &filter_caps, IX_NULLPTR);
             if (!filter_caps)
                 break;
 
@@ -1802,6 +1731,9 @@ void iGstreamerPlayerSession::handleElementAdded(GstBin *bin, GstElement *elemen
             g_object_set (G_OBJECT (element), "caps", policy_caps, NULL);
             gst_caps_unref (policy_caps);
         } while (0);
+        // g_object_get() returned a reference of our own.
+        if (filter_caps)
+            gst_caps_unref(filter_caps);
     } else if (g_str_has_prefix(elementName, "queue2")) {
         // Disable on-disk buffering.
         g_object_set(G_OBJECT(element), "temp-template", IX_NULLPTR, IX_NULLPTR);
@@ -1982,13 +1914,11 @@ void iGstreamerPlayerSession::bufferingProgressChanged(int percentFilled) ISIGNA
 
 void iGstreamerPlayerSession::playbackFinished() ISIGNAL(playbackFinished)
 
-void iGstreamerPlayerSession::tagsChanged() ISIGNAL(tagsChanged)
-
 void iGstreamerPlayerSession::streamsChanged() ISIGNAL(streamsChanged)
 
 void iGstreamerPlayerSession::seekableChanged(bool seekable) ISIGNAL(seekableChanged, seekable)
 
-void iGstreamerPlayerSession::error(int errorNum, const iString &errorString) ISIGNAL(error, errorNum, errorString)
+void iGstreamerPlayerSession::error(int errorNum, iString errorString) ISIGNAL(error, errorNum, errorString)
 
 void iGstreamerPlayerSession::invalidMedia() ISIGNAL(invalidMedia)
 

@@ -46,6 +46,8 @@ public:
         xuint64 bytesReceived;      ///< Total payload bytes received
         xuint64 binaryFramesSent;   ///< Binary data frames sent (zero-copy or copy)
         xuint64 binaryFramesRecv;   ///< Binary data frames received
+        xuint64 binaryFramesInvalid;        ///< Received binary frames dropped as malformed or not importable
+        xuint64 binaryFramesUnknownChannel; ///< Received binary frames for a channel that is not open
         xuint64 sendQueueDrops;     ///< Messages dropped due to full send queue
         xuint64 sendQueuePeak;      ///< Peak send queue depth observed
 
@@ -62,6 +64,7 @@ public:
             : messagesSent(0), messagesReceived(0)
             , bytesSent(0), bytesReceived(0)
             , binaryFramesSent(0), binaryFramesRecv(0)
+            , binaryFramesInvalid(0), binaryFramesUnknownChannel(0)
             , sendQueueDrops(0), sendQueuePeak(0)
             , shmHits(0), shmMisses(0)
             , operationsCreated(0), operationsCompleted(0), operationsTimeout(0)
@@ -76,6 +79,8 @@ public:
             d.bytesReceived      = bytesReceived      - prev.bytesReceived;
             d.binaryFramesSent   = binaryFramesSent   - prev.binaryFramesSent;
             d.binaryFramesRecv   = binaryFramesRecv   - prev.binaryFramesRecv;
+            d.binaryFramesInvalid        = binaryFramesInvalid        - prev.binaryFramesInvalid;
+            d.binaryFramesUnknownChannel = binaryFramesUnknownChannel - prev.binaryFramesUnknownChannel;
             d.sendQueueDrops     = sendQueueDrops     - prev.sendQueueDrops;
             d.sendQueuePeak      = sendQueuePeak;  // Peak is absolute, not delta
             d.shmHits            = shmHits            - prev.shmHits;
@@ -98,6 +103,8 @@ public:
         s.bytesReceived      = m_bytesReceived.value();
         s.binaryFramesSent   = m_binaryFramesSent.value();
         s.binaryFramesRecv   = m_binaryFramesRecv.value();
+        s.binaryFramesInvalid        = m_binaryFramesInvalid.value();
+        s.binaryFramesUnknownChannel = m_binaryFramesUnknownChannel.value();
         s.sendQueueDrops     = m_sendQueueDrops.value();
         s.sendQueuePeak      = m_sendQueuePeak.value();
         s.shmHits            = m_shmHits.value();
@@ -108,6 +115,9 @@ public:
         return s;
     }
 
+    /// Messages received so far, without copying the other counters
+    xuint64 messagesReceived() const { return m_messagesReceived.value(); }
+
     /// Reset all counters to zero
     void reset() {
         m_messagesSent       = 0;
@@ -116,6 +126,8 @@ public:
         m_bytesReceived      = 0;
         m_binaryFramesSent   = 0;
         m_binaryFramesRecv   = 0;
+        m_binaryFramesInvalid        = 0;
+        m_binaryFramesUnknownChannel = 0;
         m_sendQueueDrops     = 0;
         m_sendQueuePeak      = 0;
         m_shmHits            = 0;
@@ -130,6 +142,8 @@ public:
     void onMessageReceived(xuint64 bytes){ ++m_messagesReceived; m_bytesReceived += bytes; }
     void onBinaryFrameSent(xuint64 bytes){ ++m_binaryFramesSent; m_bytesSent += bytes; }
     void onBinaryFrameRecv(xuint64 bytes){ ++m_binaryFramesRecv; m_bytesReceived += bytes; }
+    void onBinaryFrameInvalid()          { ++m_binaryFramesInvalid; }
+    void onBinaryFrameUnknownChannel()   { ++m_binaryFramesUnknownChannel; }
     void onSendQueueDrop()               { ++m_sendQueueDrops; }
     void onSendQueueDepth(xuint64 depth) {
         xuint64 cur = m_sendQueuePeak.value();
@@ -148,6 +162,8 @@ private:
     iAtomicCounter<xuint64> m_bytesReceived;
     iAtomicCounter<xuint64> m_binaryFramesSent;
     iAtomicCounter<xuint64> m_binaryFramesRecv;
+    iAtomicCounter<xuint64> m_binaryFramesInvalid;
+    iAtomicCounter<xuint64> m_binaryFramesUnknownChannel;
     iAtomicCounter<xuint64> m_sendQueueDrops;
     iAtomicCounter<xuint64> m_sendQueuePeak;
     iAtomicCounter<xuint64> m_shmHits;

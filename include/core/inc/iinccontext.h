@@ -16,6 +16,7 @@
 
 #include <core/inc/iinccontextconfig.h>
 #include <core/inc/iincconnection.h>
+#include <core/inc/iincerror.h>
 #include <core/thread/ithread.h>
 #include <core/utils/ibytearray.h>
 #include <core/utils/istring.h>
@@ -27,6 +28,21 @@ class iINCEngine;
 /// @brief Client-side connection context
 /// @details Manages connection lifecycle, async operations, and auto-reconnect.
 ///          Owns its own iINCEngine instance.
+///
+/// @par Threading
+/// Every method, and every iINCStream attached to the context, belongs to the thread that owns
+/// the context. With the IO thread enabled the connection runs there, and results and signals
+/// are delivered back to the owner thread.
+///
+/// @par Reconnecting
+/// A connection that fails, or that the server ends with a BYEBYE, is retried as configured in
+/// iINCContextConfig; the reason the server gives is logged as a warning. A refusal no retry can
+/// change (INC_ERROR_PROTOCOL_MISMATCH, INC_ERROR_HANDSHAKE_FAILED, INC_ERROR_AUTH_FAILED,
+/// INC_ERROR_ACCESS_DENIED, INC_ERROR_SERVER_NOT_FOUND or INC_ERROR_HOP_LIMIT_EXCEEDED, from the
+/// server or from the context checking the server's handshake) leaves the context in
+/// STATE_FAILED; a refused direct attempt still falls back to the router given to connectTo().
+/// Slots of stateChanged() and disconnected() may call connectTo(): the context then schedules no
+/// retry of its own, and drops whatever the replaced connection still had queued.
 ///
 /// @par Key Features:
 /// - **Asynchronous**: Non-blocking async RPC calls with callbacks
@@ -68,7 +84,7 @@ public:
     /// @return 0 on success (connection attempt started), negative on error
     int connectTo(const iStringView& serverUrl, const iStringView& routerUrl = iStringView());
 
-    /// Close connection and disconnect from server immediately
+    /// Tells the server BYEBYE, then closes the connection at once
     void close();
 
     /// Get current connection state
@@ -103,7 +119,6 @@ public:
     void stateChanged(State previous, State current);
     void disconnected();
     void eventReceived(iString eventName, xuint16 version, iByteArray data);
-    void reconnecting(xint32 attemptCount);
 
 protected:
     bool event(iEvent* e) IX_OVERRIDE;
@@ -127,10 +142,18 @@ private:
     void handleHandshakeAck(iINCConnection* conn, const iINCMessage& msg);
     void handleStreamOpenAck(iINCConnection* conn, const iINCMessage& msg);
     void handleEvent(iINCConnection* conn, const iINCMessage& msg);
+    void handleByebye(iINCConnection* conn, xint32 errorCode);
+    /// Takes the context up once the handshake of conn succeeded, on the context's thread
+    void handshakeCompleted(iINCConnection* conn);
+    void noteFinalRefusal(xint32 errorCode);
     void scheduleReconnect();
 
-    /// implement Close connection and disconnect from server immediately
-    void doClose(State state);
+    /// Delay before the next reconnect attempt: exponential backoff with full jitter
+    xint64 nextReconnectDelay();
+
+    /// Ends the session in @a state at once; with @a sayByebye the server is told BYEBYE with
+    /// @a errorCode first, which it would not learn from a datagram transport until its timeout
+    void doClose(State state, bool sayByebye = false, xint32 errorCode = INC_OK);
 
     /// Establish transport connection and start handshake to the given URL
     int doConnect(const iStringView& url);
@@ -159,6 +182,9 @@ private:
     /// Send binary data with zero-copy optimization via shared memory
     iSharedDataPointer<iINCOperation> sendBinaryData(xuint32 channel, xint64 pos, const iByteArray& data);
 
+    /// Shared memory from the connection's pool for sendBinaryData(), or a null array
+    iByteArray acquireBuffer(xsizetype size);
+
     /// feedback server that data chunk has been received
     void ackDataReceived(xuint32 channel, xuint32 seqNum, xint32 size);
 
@@ -186,6 +212,10 @@ private:
     // Auto-reconnect timer ID (using iObject::startTimer/killTimer)
     int             m_reconnectTimerId;
     int             m_reconnectAttempts;
+    int             m_connectTimerId;   ///< Bounds the current connection attempt
+    xuint32         m_jitterState;      ///< Per-context PRNG, so contexts dropped together do not retry together
+    bool            m_refused;          ///< The server refused this client for good; only connectTo() tries again
+    bool            m_directRefused;    ///< The direct path refused this client for good; only the router is tried
 
     // Pending operations tracking (manually manage refcount)
     std::list<iINCOperation*> m_pendingOps; ///< Track operations with our callbacks

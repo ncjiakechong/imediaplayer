@@ -81,15 +81,15 @@ protected:
     int exec();
 
 private:
-    bool m_running;
-    bool m_finished;
-    bool m_isInFinish;
+    bool m_running IX_GUARDED_BY(m_mutex);
+    bool m_finished IX_GUARDED_BY(m_mutex);
+    bool m_isInFinish IX_GUARDED_BY(m_mutex);
 
-    bool m_exited;
-    int m_returnCode;
+    bool m_exited IX_GUARDED_BY(m_mutex);
+    int m_returnCode IX_GUARDED_BY(m_mutex);
 
-    uint m_stackSize;
-    Priority m_priority;
+    uint m_stackSize IX_GUARDED_BY(m_mutex);
+    Priority m_priority IX_GUARDED_BY(m_mutex);
 
     iThreadData* m_data;
     iThreadImpl* m_impl;

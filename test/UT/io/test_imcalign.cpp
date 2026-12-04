@@ -85,8 +85,15 @@ TEST_F(MCAlignTest, MultiplePushAlign) {
     queue->pushAlign(data2);
     queue->pushAlign(data3);
 
-    // Should have accumulated aligned data
-    EXPECT_GT(queue->length(), 0);
+    // Every byte arrives in order, regrouped into base-sized chunks
+    EXPECT_EQ(16u, queue->length());
+    iByteArray content;
+    EXPECT_EQ(0, queue->peekIterator([](const iByteArray& chunk, xint64, xint64, void* userdata) {
+        EXPECT_EQ(0, chunk.size() % 4);
+        static_cast<iByteArray*>(userdata)->append(chunk);
+        return true;
+    }, &content));
+    EXPECT_EQ(iByteArray("aaaaabbbbbcccccc"), content);
 
     delete queue;
 }

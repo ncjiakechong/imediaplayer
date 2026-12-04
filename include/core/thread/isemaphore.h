@@ -56,8 +56,8 @@ public:
         /// semaphore. This number can never be negative.
 
 private:
-    int m_avail;
-    iMutex m_mutex;
+    int m_avail IX_GUARDED_BY(m_mutex);
+    mutable iMutex m_mutex;
     iCondition m_cond;
 
     IX_DISABLE_COPY(iSemaphore)

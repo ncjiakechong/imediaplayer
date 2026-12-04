@@ -18,7 +18,6 @@
 #include <core/kernel/ideadlinetimer.h>
 #include <core/thread/iatomiccounter.h>
 #include <core/io/ilog.h>
-#include <core/io/imemblock.h>
 #include <cstdlib>
 #include <vector>
 #include <list>
@@ -263,38 +262,23 @@ private:
         if (0 != m_closing.value()) return false;
         if (m_clients.empty()) return false;
         xint32 chunkSize = m_options.payloadBytes;
-        iByteArray data;
 
         // Try to acquire from SHM pool (retry a few times without fallback allocation)
-        iMemBlock* block = IX_NULLPTR;
-        for (int i = 0; i < 5 && !block; ++i) {
-            block = acquireBuffer(chunkSize);
-            if (!block) {
+        iByteArray data;
+        for (int i = 0; i < 5 && data.isNull(); ++i) {
+            data = acquireBuffer(chunkSize);
+            if (data.isNull()) {
                 iThread::msleep(1);
             }
         }
-        if (block) {
-            if (block->pool()) {
-                static bool printed = false;
-                if (!printed) {
-                    ilog_info("[Server] Pool blockSizeMax: ", block->pool()->blockSizeMax());
-                    printed = true;
-                }
-            }
-            // T1.1: per-packet harness memset removed to unmask library
-            // throughput. The checksum is computed on the block's actual bytes
-            // and verified against those same bytes on the client, so buffer
-            // content need not be initialized here.
-
-            // Wrap in iByteArray (zero-copy)
-            // block starts with Ref=0. dp will increment to 1. data will increment to 2.
-            // dp destruction decrements to 1. data holds the sole reference.
-            iByteArray::DataPointer dp(static_cast<iTypedArrayData<char>*>(block), (char*)block->data().value(), chunkSize);
-            data = iByteArray(dp);
-        } else {
-            ilog_warn("[Server] acquireBuffer returned nullptr after retries, skipping send");
+        if (data.isNull()) {
+            ilog_warn("[Server] acquireBuffer returned no buffer after retries, skipping send");
             return false;
         }
+        // T1.1: per-packet harness memset removed to unmask library
+        // throughput. The checksum is computed on the block's actual bytes
+        // and verified against those same bytes on the client, so buffer
+        // content need not be initialized here.
 
         // Calculate checksum for verification
         xint64 checksum = m_options.enableChecksum ? calculateChecksum(data.constData(), data.size()) : 0;

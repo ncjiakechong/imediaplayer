@@ -22,6 +22,7 @@
 #include <core/inc/iincmessage.h>
 #include <core/kernel/ieventsource.h>
 #include <core/kernel/ieventdispatcher.h>
+#include <core/utils/ivarlengtharray.h>
 #include <core/io/ilog.h>
 
 #include "inc/irtpdevice.h"
@@ -145,15 +146,6 @@ public:
         bool hasError   = (m_pollFd.revents & IX_IO_ERR) != 0;
         m_pollFd.revents = 0;
 
-        // Server two-stage: first datagram from a new peer -> announce a
-        // connection and wait for the protocol stack before processing data.
-        if (readReady && (rtp->role() == iRtpDevice::ROLE_SERVER)
-            && rtp->m_addrToChannel.empty() && !rtp->m_pendingClient) {
-            rtp->m_pendingClient = new iRtpClientDevice(rtp);
-            IEMIT rtp->newConnection(rtp->m_pendingClient);
-            return true;
-        }
-
         if (readReady) {
             rtp->processRx();
             if (!m_device) return true;
@@ -163,7 +155,7 @@ public:
             if (!m_device) return true;
         }
         if (hasError) {
-            ilog_warn("[", rtp->peerAddress(), "] RTP socket error fd:", m_pollFd.fd);
+            ilog_debug("[", rtp->peerAddress(), "] RTP socket error fd:", m_pollFd.fd);
             IEMIT rtp->errorOccurred(INC_ERROR_CHANNEL);
             return false;
         }
@@ -193,7 +185,6 @@ iRtpDevice::iRtpDevice(Role role, iObject* parent)
     , m_rxTimestamp(0)
     , m_rxExpectSeq(0)
     , m_rxHave(false)
-    , m_pendingClient(IX_NULLPTR)
 {
 }
 
@@ -230,10 +221,11 @@ int iRtpDevice::connectToHost(const iString& host, xuint16 port)
     setNonBlocking(true);
 
     int result = ::connect(m_sockfd, addrResult->ai_addr, addrResult->ai_addrlen);
+    const int error = (result < 0) ? errno : 0;
     ::freeaddrinfo(addrResult);
     if (result < 0) {
         close();
-        ilog_error("[] RTP connect failed:", errno);
+        ilog_error("[] RTP connect to ", host, " failed:", error);
         return INC_ERROR_CONNECTION_FAILED;
     }
 
@@ -252,7 +244,7 @@ int iRtpDevice::connectToHost(const iString& host, xuint16 port)
     m_eventSource = new iRtpEventSource(this);
     configEventAbility(true, false);
 
-    ilog_info("[] RTP connected to ", host, ":", port);
+    ilog_debug("[] RTP connected to ", host, ":", port);
     IEMIT connected();
     return INC_OK;
 }
@@ -410,8 +402,9 @@ xint64 iRtpDevice::sendDatagram(const iByteArray& data)
     }
 
     if (n >= 0) return static_cast<xint64>(n);
-    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-    ilog_error("[", peerAddress(), "] RTP send failed:", errno);
+    const int error = errno;
+    if (error == EAGAIN || error == EWOULDBLOCK) return 0;
+    ilog_debug("[", peerAddress(), "] RTP send failed:", error);
     return -1;
 }
 
@@ -422,15 +415,14 @@ xint64 iRtpDevice::sendToClient(const void* clientSockaddr, const iByteArray& da
     ssize_t n = ::sendto(m_sockfd, data.constData(), data.size(), 0,
                          reinterpret_cast<const struct sockaddr*>(ss), slen);
     if (n >= 0) return static_cast<xint64>(n);
-    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-    ilog_error("[", peerAddress(), "] RTP sendToClient failed:", errno);
+    const int error = errno;
+    if (error == EAGAIN || error == EWOULDBLOCK) return 0;
+    ilog_debug("[", peerAddress(), "] RTP sendToClient failed:", error);
     return -1;
 }
 
 void iRtpDevice::removeClient(iRtpClientDevice* client)
 {
-    if (m_pendingClient == client)
-        m_pendingClient = IX_NULLPTR;
     for (ClientMap::iterator it = m_addrToChannel.begin(); it != m_addrToChannel.end(); ++it) {
         if (it->second == client) {
             m_addrToChannel.erase(it);
@@ -575,8 +567,11 @@ void iRtpDevice::processRx()
         ssize_t n = ::recvfrom(m_sockfd, buf.data(), buf.size(), 0,
                                reinterpret_cast<struct sockaddr*>(&src), &addrLen);
         if (n <= 0) {
-            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                ilog_error("[", peerAddress(), "] RTP read failed:", errno);
+            const int error = errno;
+            const SocketFailure failure = (n < 0) ? classifySocketError(error) : FAILURE_RETRY;
+            // A listener serves every peer, so one peer's ICMP error or a brief shortage must not stop it
+            if ((FAILURE_RETRY != failure) && ((ROLE_SERVER != role()) || (FAILURE_FATAL == failure))) {
+                ilog_debug("[", peerAddress(), "] RTP read failed:", error);
                 IEMIT errorOccurred(INC_ERROR_DISCONNECTED);
             }
             break;
@@ -623,11 +618,9 @@ void iRtpDevice::processRx()
         ClientMap::iterator it = m_addrToChannel.find(key);
         if (it != m_addrToChannel.end()) {
             client = it->second;
-        } else if (m_pendingClient) {
-            m_pendingClient->updateClientInfo(src);
-            m_addrToChannel[key] = m_pendingClient;
-            client = m_pendingClient;
-            m_pendingClient = IX_NULLPTR;
+        } else if (!acceptsNewPeer(pkt.payload().constData(), pkt.payload().size())) {
+            // A new peer's first fragment must carry the header of its handshake
+            continue;
         } else {
             iRtpClientDevice* nc = new iRtpClientDevice(this, src);
             m_addrToChannel[key] = nc;
@@ -658,10 +651,7 @@ void iRtpDevice::close()
         m_sockfd = -1;
     }
 
-    if (m_pendingClient) {
-        delete m_pendingClient;
-        m_pendingClient = IX_NULLPTR;
-    }
+    closePeers();
     m_addrToChannel.clear();
 
     m_isConnected = false;
@@ -678,6 +668,24 @@ void iRtpDevice::close()
     }
     iIODevice::close();
     IEMIT disconnected();
+}
+
+void iRtpDevice::closePeers()
+{
+    // Like a stream whose socket failed, each peer reports the loss and its owner closes it;
+    // one the owner leaves open is closed here. An owner may close or delete any peer meanwhile,
+    // which removes it from the table, so each one is looked up again before it is touched.
+    iVarLengthArray<xuint64, 16> peers;
+    for (ClientMap::const_iterator it = m_addrToChannel.begin(); it != m_addrToChannel.end(); ++it)
+        peers.append(it->first);
+    for (int i = 0; i < peers.size(); ++i) {
+        ClientMap::const_iterator it = m_addrToChannel.find(peers[i]);
+        if (it == m_addrToChannel.end()) continue;
+        iRtpClientDevice* peer = it->second;
+        IEMIT peer->errorOccurred(INC_ERROR_DISCONNECTED);
+        if (m_addrToChannel.find(peers[i]) != m_addrToChannel.end())
+            peer->close();
+    }
 }
 
 // Android gives every network its own routing table and sends unmarked sockets

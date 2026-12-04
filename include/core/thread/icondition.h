@@ -35,7 +35,7 @@ public:
     ~iCondition();
         /// Destroys the Condition.
 
-    int wait(iMutex& mutex, long milliseconds);
+    int wait(iMutex& mutex, long milliseconds) IX_REQUIRES(mutex);
         /// Unlocks the mutex (which must be locked upon calling
         /// wait()) and waits for the given time until the Condition is signalled.
         ///

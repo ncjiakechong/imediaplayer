@@ -62,11 +62,52 @@ public:
     }
 
     // ===== Connection Limits =====
+    // A client is a unix user or an IP address (IPv6 per /64). Loopback peers, peers running as
+    // the server's own user and trustedClients() only count toward the global limits. Stream
+    // (TCP, unix) and datagram (UDP, RTP) connections are counted apart, each against the full
+    // limits, since the source of a datagram can be forged. A value <= 0 is unlimited.
+
+    /// Connections that completed their handshake; one more is refused with a BYEBYE of INC_ERROR_TOO_MANY_CONNS
     int maxConnections() const { return m_maxConnections; }
     void setMaxConnections(int max) { m_maxConnections = max; }
 
+    /// Connections that completed their handshake, per client
     int maxConnectionsPerClient() const { return m_maxConnectionsPerClient; }
     void setMaxConnectionsPerClient(int max) { m_maxConnectionsPerClient = max; }
+
+    /// Connections still in their handshake; while the limit is reached the server stops accepting
+    /// and lets new connections wait in the listen backlog
+    int maxPendingConnections() const { return m_maxPendingConnections; }
+    void setMaxPendingConnections(int max) { m_maxPendingConnections = max; }
+
+    /// Connections still in their handshake, per client; more are closed right after accept
+    int maxPendingConnectionsPerClient() const { return m_maxPendingConnectionsPerClient; }
+    void setMaxPendingConnectionsPerClient(int max) { m_maxPendingConnectionsPerClient = max; }
+
+    /// Clients exempt from the per-client limits, such as a Router that brings many clients over
+    /// one address; entries separated by ';': "192.0.2.7", "10.1.0.0/16", "2001:db8:1::/48" or
+    /// "uid:1000". Malformed entries are logged and ignored when the server starts listening.
+    iString trustedClients() const { return m_trustedClients; }
+    void setTrustedClients(const iString& clients) { m_trustedClients = clients; }
+
+    // ===== Per-Connection Quotas (<= 0 is unlimited) =====
+
+    /// Streams one connection may have open; a further STREAM_OPEN is answered with an
+    /// INC_MSG_STREAM_OPEN_ACK that carries only the int32 INC_ERROR_RESOURCE_UNAVAILABLE
+    int maxChannelsPerConnection() const { return m_maxChannelsPerConnection; }
+    void setMaxChannelsPerConnection(int max) { m_maxChannelsPerConnection = max; }
+
+    /// Event patterns one connection may subscribe to; a further SUBSCRIBE is answered with INC_ERROR_RESOURCE_UNAVAILABLE
+    int maxSubscriptionsPerConnection() const { return m_maxSubscriptionsPerConnection; }
+    void setMaxSubscriptionsPerConnection(int max) { m_maxSubscriptionsPerConnection = max; }
+
+    /// Method calls of one connection still waiting for sendMethodReply(); further calls fail at
+    /// once with INC_ERROR_RESOURCE_UNAVAILABLE. A call left unanswered for clientTimeoutMs()
+    /// stops counting, so a server that drops some calls does not lock a client out for good.
+    /// While the limit is on, a call repeating the sequence of one still waiting is dropped, so a
+    /// duplicated datagram never runs a call twice; <= 0 turns both off.
+    int maxPendingCallsPerConnection() const { return m_maxPendingCallsPerConnection; }
+    void setMaxPendingCallsPerConnection(int max) { m_maxPendingCallsPerConnection = max; }
 
     // ===== Resource Limits =====
     xuint32 sharedMemorySize() const { return m_sharedMemorySize; }
@@ -95,9 +136,18 @@ public:
     void setPrivateKeyPath(const iString& path) { m_privateKeyPath = path; }
 
     // ===== Timeouts =====
+
+    /// Time from accept until the handshake must be complete; traffic does not extend it (<= 0: no limit)
+    int handshakeTimeoutMs() const { return m_handshakeTimeoutMs; }
+    void setHandshakeTimeoutMs(int timeout) { m_handshakeTimeoutMs = timeout; }
+
+    /// Liveness of established connections (<= 0: disabled). A peer that sent nothing for half of
+    /// it is pinged; it is closed once nothing arrived for all of it, or once data queued for it
+    /// made no progress for all of it.
     int clientTimeoutMs() const { return m_clientTimeoutMs; }
     void setClientTimeoutMs(int timeout) { m_clientTimeoutMs = timeout; }
 
+    /// @deprecated Not used by the server; kept for source compatibility
     int exitIdleTimeMs() const { return m_exitIdleTimeMs; }
     void setExitIdleTimeMs(int time) { m_exitIdleTimeMs = time; }
 
@@ -126,6 +176,14 @@ private:
     // Connection limits
     int m_maxConnections;
     int m_maxConnectionsPerClient;
+    int m_maxPendingConnections;
+    int m_maxPendingConnectionsPerClient;
+    iString m_trustedClients;
+
+    // Per-connection quotas
+    int m_maxChannelsPerConnection;
+    int m_maxSubscriptionsPerConnection;
+    int m_maxPendingCallsPerConnection;
 
     // Resource limits
     bool m_disableSharedMemory;
@@ -140,6 +198,7 @@ private:
     iString m_privateKeyPath;
 
     // Timeouts
+    int m_handshakeTimeoutMs;  // 10 seconds
     int m_clientTimeoutMs;  // 60 seconds
     int m_exitIdleTimeMs;      // Never exit
     int m_protocolTimeoutMs; // 500ms for protocol operations (handshake, ping-pong)

@@ -65,6 +65,7 @@ void iMCAlign::push(const iByteArray& c)
 
             if (c.length() > static_cast<xsizetype>(l)) {
                 /* Save the remainder of the memory block */
+                m_current = c;
                 m_current.data_ptr().setBegin(m_current.data_ptr().begin() + l);
                 m_current.data_ptr().size -= l;
             }

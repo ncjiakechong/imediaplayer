@@ -62,6 +62,7 @@ public:
     // --- Common ---
     iString peerAddress(bool withScheme = false) const IX_OVERRIDE;
     bool isLocal() const IX_OVERRIDE;
+    bool isDatagram() const IX_OVERRIDE { return true; }
 
     iString localAddress() const { return m_localAddr; }
     xuint16 localPort() const { return m_localPort; }
@@ -81,6 +82,8 @@ public:
     // iIODevice interface
     bool isSequential() const IX_OVERRIDE { return true; }
     xint64 bytesAvailable() const IX_OVERRIDE;
+    /// A listener also ends its peers: each one reports INC_ERROR_DISCONNECTED to its owner, the
+    /// receiver of newConnection(), which closes it. Peers are never deleted here.
     void close() IX_OVERRIDE;
 
     int getSocketError();
@@ -108,6 +111,7 @@ private:
     bool bindToInterface(const char* ifname);
     void updatePeerFromRaw(const void* srcAddr);   ///< sockaddr_storage*
     void emitMessageFromAccum();
+    void closePeers();
 
     int            m_sockfd;
     int            m_addrFamily;
@@ -136,7 +140,6 @@ private:
     bool           m_rxHave;
 
     // Server multi-client routing (per-peer iRtpClientDevice)
-    iRtpClientDevice* m_pendingClient;
     #if __cplusplus >= 201103L
     typedef std::unordered_map<xuint64, iRtpClientDevice*> ClientMap;
     #else
