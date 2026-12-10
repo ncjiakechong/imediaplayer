@@ -25,7 +25,7 @@ struct IX_CORE_EXPORT iRtpHeader
 class IX_CORE_EXPORT iRtpPacket
 {
 public:
-    enum { FixedHeaderSize = 12 };
+    enum { FixedHeaderSize = 12, MaxHeaderSize = FixedHeaderSize + 15 * 4 };
 
     iRtpPacket();
     iRtpPacket(const iRtpHeader& header, const iByteArray& payload);
@@ -41,6 +41,14 @@ public:
     static bool decode(const char* data, xsizetype size, iRtpPacket* packet);
     static bool decode(const iByteArray& data, iRtpPacket* packet)
     { return decode(data.constData(), data.size(), packet); }
+
+    /// Writes a header as encode() puts it on the wire into out, which holds MaxHeaderSize bytes;
+    /// returns its size
+    static xsizetype writeHeader(const iRtpHeader& header, char* out);
+
+    /// Reads the header of a packet where it lies; the payload is then the payloadSize bytes at
+    /// offset into data
+    static bool parse(const char* data, xsizetype size, iRtpHeader* header, xsizetype* offset, xsizetype* payloadSize);
 
 private:
     iRtpHeader m_header;

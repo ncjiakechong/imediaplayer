@@ -108,9 +108,6 @@ public:
     /// @param addr Destination address
     /// @return Bytes sent, or -1 on error
     xint64 sendTo(iUDPClientDevice* client, const iINCMessage& msg);
-    /// Reads one datagram. A listener hands it to the peer of its source, announcing a new source
-    /// with newConnection() first, and returns an empty array; called by processRx()
-    iByteArray receiveFrom(xint64* readErr);
     
     /// Remove client from tracking (called when client device closes)
     /// @param client Client device pointer
@@ -152,6 +149,13 @@ private:
     void updateLocalInfo();
     void closePeers();
 
+    /// Receives one datagram into m_rxBuffer; returns its size, or -1 once none is left or reading failed
+    xsizetype receiveDatagram(struct sockaddr_storage* from);
+
+    /// A listener hands a datagram to the peer of its source, announcing a new source with
+    /// newConnection() first
+    void routeDatagram(const struct sockaddr_storage& from, const char* data, xsizetype size);
+
     int                 m_sockfd;
     int                 m_addrFamily;   ///< AF_INET or AF_INET6
     iString             m_peerAddr;
@@ -170,6 +174,8 @@ private:
     typedef std::map<xuint64, iUDPClientDevice*> ClientMap;
     #endif
     ClientMap m_addrToChannel;  ///< Client address -> channel ID mapping
+
+    iByteArray m_rxBuffer;      ///< Every datagram is received into it; messages copy their payload out
 
     IX_DISABLE_COPY(iUDPDevice)
 };

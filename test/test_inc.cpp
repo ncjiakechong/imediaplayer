@@ -17,14 +17,18 @@
 #include <core/kernel/itimer.h>
 #include <core/kernel/ideadlinetimer.h>
 #include <core/thread/iatomiccounter.h>
+#include <core/thread/imutex.h>
+#include <core/thread/ithread.h>
 #include <core/io/ilog.h>
 #include <cstdlib>
+#include <time.h>
 #include <vector>
 #include <list>
 #include <map>
 #include <utility>
 
-#define ILOG_TAG "test"
+// Apart from the other test cases, whose lines would otherwise use up the rate ilog allows the tag
+#define ILOG_TAG "inctest"
 
 using namespace iShell;
 
@@ -72,16 +76,51 @@ static inline xint64 currentTimeMs() {
     return iDeadlineTimer::current().deadline();
 }
 
+static double megabytesPerSecond(xint64 bytes, xint64 ms) {
+    return (ms > 0) ? (double)bytes / ms * 1000.0 / 1024.0 / 1024.0 : 0.0;
+}
+
+// Reads the CPU time of the IO thread it lives on, for the server's statistics per IO thread
+class ThreadProbe : public iObject
+{
+    IX_OBJECT(ThreadProbe)
+public:
+    ThreadProbe() : connections(0), bytesAcked(0), cpuAtStart(0) {}
+
+    /// CPU time (ns) of its thread, read there; 0 once that thread ended
+    xint64 cpuTime() {
+        xint64 nsecs = 0;
+        if (iThread::currentThread() == thread())
+            readCpuTime(&nsecs);
+        else if (thread() && thread()->isRunning())
+            invokeMethod(this, &ThreadProbe::readCpuTime, &nsecs, BlockingQueuedConnection);
+        return nsecs;
+    }
+
+    void readCpuTime(xint64* nsecs) {
+        struct timespec now;
+        *nsecs = (0 == clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now)) ? (xint64)now.tv_sec * 1000000000LL + now.tv_nsec : 0;
+    }
+
+    /// Called on its thread, so that @a target can delete it
+    void moveTo(iThread* target) { moveToThread(target); }
+
+    int connections;                    ///< Clients whose stream its thread serves
+    iAtomicCounter<xint64> bytesAcked;  ///< Acknowledged by the clients its thread serves, or handed over to them as copies nobody acknowledges
+    xint64 cpuAtStart;                  ///< Its thread's CPU time when the transmission started
+};
+
 // Server: Sends data to all connected clients via sendBinaryData (simulating stream)
 class StreamServer : public iINCServer
 {
     IX_OBJECT(StreamServer)
 public:
     struct ClientInfo {
-        ClientInfo(iINCConnection* c = IX_NULLPTR, xuint32 id = 0)
-            : conn(c), channelId(id) {}
+        ClientInfo(iINCConnection* c = IX_NULLPTR, xuint32 id = 0, ThreadProbe* p = IX_NULLPTR)
+            : conn(c), channelId(id), probe(p) {}
         iINCConnection* conn;
         xuint32 channelId;
+        ThreadProbe* probe;     ///< Of the IO thread serving the connection
     };
 
     struct SharedPacket {
@@ -127,27 +166,28 @@ public:
     };
 
     struct CallbackContext {
-        CallbackContext(StreamServer* s, iINCConnection* c, SharedPacket* p)
-            : server(s), conn(c), packet(p) {}
+        CallbackContext(StreamServer* s, SharedPacket* p, ThreadProbe* t)
+            : server(s), packet(p), probe(t) {}
         StreamServer* server;
-        iINCConnection* conn;
         SharedPacket* packet;
+        ThreadProbe* probe;
     };
 
     StreamServer(int numClients, const PerfOptions& options, iObject* parent = IX_NULLPTR)
         : iINCServer(iString("Server"), parent)
         , m_numClients(numClients)
         , m_options(options)
-        , m_totalBytesSent(0)
         , m_startTime(0)
         , m_lastLogTime(0)
         , m_closing(0)
+        , m_clientsLock(iMutex::Recursive)
         , m_bytesAtLastLog(0)
         , m_inflightPackets(0)
+        , m_lastAckTime(0)
+        , m_failedSends(0)
+        , m_timedOutSends(0)
+        , m_sampleTimer(IX_NULLPTR)
     {
-        
-        m_startTime = currentTimeMs();
-        
         connect(this, &iINCServer::clientConnected, this, &StreamServer::onClientConnected);
         connect(this, &iINCServer::clientDisconnected, this, &StreamServer::onClientDisconnected);
         connect(this, &iINCServer::streamOpened, this, &StreamServer::onStreamOpened);
@@ -174,13 +214,49 @@ public:
     }
 
     void printStats() {
-        xint64 now = currentTimeMs();
-        xint64 diff = now - m_startTime;
-        if (diff > 0) {
-            double speed = (double)m_totalBytesSent / diff * 1000.0 / 1024.0 / 1024.0;
-            ilog_info("[Server] Final Throughput: ", speed, " MB/s (Total: ", m_totalBytesSent, " bytes in ", diff, " ms)");
+        if (m_sampleTimer)
+            m_sampleTimer->stop();
+
+        // Logged at once, as it is with the rate ilog allows the tag spent that it matters most
+        iString stats("[Server] ");
+        if (m_startTime > 0) {
+            // Clients that left ended the transmission with the last ACK; otherwise it lasts until now
+            bool transmitting = false;
+            {
+                iMutex::ScopedLock lock(m_clientsLock);
+                transmitting = !m_clients.empty();
+            }
+            const xint64 window = (transmitting ? currentTimeMs() : m_lastAckTime.value()) - m_startTime;
+            const xint64 acked = bytesAcked();
+            stats += iString::asprintf("Final Throughput: %f MB/s (Total: %lld bytes in %lld ms)\n  Sends failed/timed out: %lld/%lld",
+                                       megabytesPerSecond(acked, window), (long long)acked, (long long)window,
+                                       (long long)m_failedSends.value(), (long long)m_timedOutSends.value());
+            for (size_t i = 0; i < m_probes.size(); ++i) {
+                ThreadProbe* probe = m_probes[i];
+                const xint64 cpuMs = (probe->cpuTime() - probe->cpuAtStart) / 1000000;
+                stats += iString::asprintf("\n  IO thread %s: connections=%d throughput=%f MB/s cpu=%lld ms (%.1f%%)",
+                                           probe->objectName().toUtf8().constData(), probe->connections,
+                                           megabytesPerSecond(probe->bytesAcked.value(), window), (long long)cpuMs,
+                                           (window > 0) ? 100.0 * cpuMs / window : 0.0);
+            }
+            stats += iString("\n  ");
         }
-        ilog_info("[Server] ", dumpMetrics(true).toUtf8().constData());
+        stats += dumpMetrics(true);
+        ilog_info(stats);
+    }
+
+    /// Only once close() returned: until then an acknowledgement still counts on its IO thread's probe
+    void disposeProbes() {
+        for (size_t i = 0; i < m_probes.size(); ++i) {
+            ThreadProbe* probe = m_probes[i];
+            iThread* thread = probe->thread();
+            if (thread && (thread != iThread::currentThread()) && thread->isRunning())
+                invokeMethod(probe, &ThreadProbe::moveTo, iThread::currentThread(), BlockingQueuedConnection);
+            else
+                probe->moveToThread(iThread::currentThread());  // Adopted from a thread that ended
+            delete probe;
+        }
+        m_probes.clear();
     }
 
 protected:
@@ -202,6 +278,7 @@ private:
         ilog_info("[Server] Client disconnected");
         
         // Remove all streams for this connection
+        iMutex::ScopedLock lock(m_clientsLock);
         for (std::list<ClientInfo>::iterator it = m_clients.begin(); it != m_clients.end(); ) {
             if (it->conn == connection) {
                 it = m_clients.erase(it);
@@ -215,9 +292,15 @@ private:
         if (mode & iINCChannel::MODE_READ) { // Client wants to read
             IX_ASSERT(conn->peerName() == iString("Client"));
             IX_ASSERT(name == iString("ClientStream"));
-            ilog_info("[Server] Stream opened: name=", name, ", channel=", channelId);
-            m_clients.push_back(ClientInfo(conn, channelId));
-            const size_t clientCount = m_clients.size();
+            ThreadProbe* probe = probeOf(conn->thread());
+            ++probe->connections;
+            size_t clientCount = 0;
+            {
+                iMutex::ScopedLock lock(m_clientsLock);
+                m_clients.push_back(ClientInfo(conn, channelId, probe));
+                clientCount = m_clients.size();
+            }
+            ilog_info("[Server] Stream opened: name=", name, ", channel=", channelId, ", IO thread ", probe->objectName());
 
             ilog_info("[Server] Client connected. Total clients: ", clientCount, "/", m_numClients);
 
@@ -230,6 +313,7 @@ private:
 
     void onStreamClosed(iINCConnection* conn, xuint32 channelId) {
         ilog_info("[Server] Stream closed on channel ", channelId);
+        iMutex::ScopedLock lock(m_clientsLock);
         for (std::list<ClientInfo>::iterator it = m_clients.begin(); it != m_clients.end(); ++it) {
             if (it->conn == conn && it->channelId == channelId) {
                 m_clients.erase(it);
@@ -240,27 +324,99 @@ private:
 
     void startSending() {
         ilog_info("[Server] Starting data transmission...");
+        // The statistics cover the transmission, not the clients connecting
+        if (0 == m_startTime) {
+            m_startTime = currentTimeMs();
+            m_lastLogTime = m_startTime;
+            m_lastAckTime = m_startTime;
+            for (size_t i = 0; i < m_probes.size(); ++i)
+                m_probes[i]->cpuAtStart = m_probes[i]->cpuTime();
+            m_sampleTimer = new iTimer(this);
+            connect(m_sampleTimer, &iTimer::timeout, this, &StreamServer::printSample);
+            m_sampleTimer->start(m_options.logIntervalMs);
+        }
         tryFillWindow();
     }
 
+    /// The probe of the IO thread @a thread, made on first use
+    ThreadProbe* probeOf(iThread* thread) {
+        for (size_t i = 0; i < m_probes.size(); ++i) {
+            if (m_probes[i]->thread() == thread)
+                return m_probes[i];
+        }
+        ThreadProbe* probe = new ThreadProbe();
+        probe->setObjectName(thread ? thread->objectName() : iString("?"));
+        probe->moveToThread(thread);
+        m_probes.push_back(probe);
+        return probe;
+    }
+
+    xint64 bytesAcked() const {
+        xint64 bytes = 0;
+        for (size_t i = 0; i < m_probes.size(); ++i)
+            bytes += m_probes[i]->bytesAcked.value();
+        return bytes;
+    }
+
+    /// Throughput of the last interval, what each IO thread did since the transmission started,
+    /// and the server's counters, logged at once to spend a single line of the rate ilog allows
+    void printSample() {
+        const xint64 now = currentTimeMs();
+        const xint64 acked = bytesAcked();
+        iString sample = iString::asprintf("[Server] Throughput Interval(%ds): %f MB/s | Avg: %f MB/s (Total: %lld bytes)\n  Sample %lld ms",
+                                           m_options.logIntervalMs / 1000, megabytesPerSecond(acked - m_bytesAtLastLog, now - m_lastLogTime),
+                                           megabytesPerSecond(acked, now - m_startTime), (long long)acked, (long long)(now - m_startTime));
+        m_lastLogTime = now;
+        m_bytesAtLastLog = acked;
+        for (size_t i = 0; i < m_probes.size(); ++i) {
+            ThreadProbe* probe = m_probes[i];
+            sample += iString::asprintf("\n  IO thread %s: connections=%d acked=%lld cpu=%lld ms", probe->objectName().toUtf8().constData(),
+                                        probe->connections, (long long)probe->bytesAcked.value(),
+                                        (long long)((probe->cpuTime() - probe->cpuAtStart) / 1000000));
+        }
+        sample += iString("\n  ") + dumpMetrics(false);
+        ilog_info(sample);
+    }
+
+    /// What became of a packet sendBroadcastPacket() was given a slot of the window for
+    enum SendResult {
+        SEND_NOTHING,       ///< Nothing went out
+        SEND_UNTRACKED,     ///< It went out, but no completion comes back: copies only, or sends that all ended at once
+        SEND_TRACKED        ///< Its operations are in flight, and whichever of them ends last gives the slot back
+    };
+
+    /// Takes a slot of the window unless all of them are taken
+    bool reserveSlot() {
+        int inflight = m_inflightPackets.value();
+        while (inflight < m_options.inflightPerClient) {
+            if (m_inflightPackets.testAndSet(inflight, inflight + 1, inflight))
+                return true;
+        }
+        return false;
+    }
+
+    // Completions refill the window from every IO thread at once, so a packet takes its slot before it
+    // goes out, and the slot comes back once: no more than -i packets are ever in flight
     void tryFillWindow() {
-        if (0 != m_closing.value()) return;
-        while (m_inflightPackets.value() < m_options.inflightPerClient) {
-            const int inflightBefore = m_inflightPackets.value();
-            if (!sendBroadcastPacket()) {
-                break;
-            }
-            if (m_inflightPackets.value() == inflightBefore) {
-                // NOACK copy path has no completion callback to refill the window.
+        while ((0 == m_closing.value()) && reserveSlot()) {
+            const SendResult sent = sendBroadcastPacket();
+            if (SEND_TRACKED == sent)
+                continue;
+
+            m_inflightPackets--;
+            // Without a completion to come back, nothing else refills the window
+            if (SEND_UNTRACKED == sent)
                 iTimer::singleShot(1, 0, this, &StreamServer::tryFillWindow);
-                break;
-            }
+            break;
         }
     }
 
-    bool sendBroadcastPacket() {
-        if (0 != m_closing.value()) return false;
-        if (m_clients.empty()) return false;
+    SendResult sendBroadcastPacket() {
+        if (0 != m_closing.value()) return SEND_NOTHING;
+        // Held while the packet goes out, as the server's thread adds and drops clients. An operation
+        // that fails at once completes inline and may send the next packet from here: it is recursive.
+        iMutex::ScopedLock lock(m_clientsLock);
+        if (m_clients.empty()) return SEND_NOTHING;
         xint32 chunkSize = m_options.payloadBytes;
 
         // Try to acquire from SHM pool (retry a few times without fallback allocation)
@@ -273,7 +429,7 @@ private:
         }
         if (data.isNull()) {
             ilog_warn("[Server] acquireBuffer returned no buffer after retries, skipping send");
-            return false;
+            return SEND_NOTHING;
         }
         // T1.1: per-packet harness memset removed to unmask library
         // throughput. The checksum is computed on the block's actual bytes
@@ -288,55 +444,42 @@ private:
         // Hold the producer reference across the loop; completion may run during callback registration.
         packet->pending++;
         int successfulSends = 0;
+        bool handedOver = false;
         for (std::list<ClientInfo>::iterator it = m_clients.begin(); it != m_clients.end(); ++it) {
             ClientInfo& client = *it;
             iSharedDataPointer<iINCOperation> op = sendBinaryData(client.conn, client.channelId, checksum, data);
             if (op) {
                 op->setTimeout(m_options.opTimeoutMs);
-                CallbackContext* ctx = new CallbackContext(this, client.conn, packet);
+                CallbackContext* ctx = new CallbackContext(this, packet, client.probe);
                 packet->pending++;
                 op->setFinishedCallback(&StreamServer::onPacketSent, ctx);
                 successfulSends++;
             } else {
-                // Non-SHM copy send is fire-and-forget and intentionally has no operation.
+                // Non-SHM copy send is fire-and-forget and intentionally has no operation; it counts
+                // as delivered once handed over.
+                client.probe->bytesAcked += static_cast<xint64>(chunkSize);
+                handedOver = true;
                 successfulSends++;
             }
         }
+        if (handedOver)
+            m_lastAckTime = currentTimeMs();
 
         if (successfulSends == 0) {
             delete packet;
-            return false;
+            return SEND_NOTHING;
         }
         if (--packet->pending == 0) {
             delete packet;
-        } else {
-            m_inflightPackets++;
+            return SEND_UNTRACKED;
         }
-        
-        m_totalBytesSent += static_cast<xint64>(chunkSize) * successfulSends;
-
-        xint64 now = currentTimeMs();
-        if (now - m_lastLogTime > m_options.logIntervalMs) {
-            xint64 intervalTime = now - m_lastLogTime;
-            m_lastLogTime = now;
-            xint64 diff = now - m_startTime;
-            
-            xint64 intervalBytes = m_totalBytesSent - m_bytesAtLastLog;
-            m_bytesAtLastLog = m_totalBytesSent;
-
-            if (diff > 0 && intervalTime > 0) {
-                double avgSpeed = (double)m_totalBytesSent / diff * 1000.0 / 1024.0 / 1024.0;
-                double intervalSpeed = (double)intervalBytes / intervalTime * 1000.0 / 1024.0 / 1024.0;
-                ilog_info("[Server] Throughput Interval(", m_options.logIntervalMs / 1000, "s): ", intervalSpeed, " MB/s | Avg: ", avgSpeed, " MB/s (Total: ", m_totalBytesSent, " bytes)");
-            }
-        }
-
-        return true;
+        return SEND_TRACKED;
     }
 
-    // Runs on the INC I/O thread - iINCOperation::setState() calls it inline. It refills the
-    // window from here, which races m_clients against the server thread by design: the queue
-    // hop that closed the race cost ~34% throughput and was traded away deliberately.
+    // Runs where the operation ends, inline from iINCOperation::setState(): on the connection's IO
+    // thread when the client answers, on the thread that sent the packet when it times out. It refills
+    // the window right there, under the lock m_clients takes against the server thread: a queue hop
+    // back to that thread instead cost ~34% throughput.
     static void onPacketSent(iINCOperation* op, void* userData) {
         CallbackContext* ctx = static_cast<CallbackContext*>(userData);
         if (!ctx) {
@@ -346,11 +489,9 @@ private:
         if (op) {
             iINCOperation::State state = op->getState();
 
-            // During shutdown the protocol destructor cancels all pending
-            // operations after erasing them from its map. At that point the
-            // owning connection (and potentially other connections) may have
-            // already been destroyed, so we must not touch ctx->conn at all.
-            // Just clean up our callback context and return.
+            // During shutdown the protocol destructor cancels every operation still pending, by when
+            // the connections may be gone. Nothing refills the window any more, so only the callback
+            // context is cleaned up.
             if (state == iINCOperation::STATE_CANCELLED) {
                 if (ctx->packet) {
                     if (--ctx->packet->pending == 0) {
@@ -363,16 +504,30 @@ private:
 
             if (state == iINCOperation::STATE_FAILED) {
                 const xint32 errorCode = op->errorCode();
-                if (errorCode == INC_ERROR_DISCONNECTED && ctx->server && ctx->server->m_closing.value())
+                if (errorCode == INC_ERROR_DISCONNECTED && ctx->server && ctx->server->m_closing.value()) {
                     ilog_debug("[Server] Send cancelled during shutdown");
-                else
+                } else {
+                    if (ctx->server)
+                        ++ctx->server->m_failedSends;
                     ilog_warn("[Server] Send operation failed, error code: ", errorCode);
+                }
             } else if (state == iINCOperation::STATE_TIMEOUT) {
+                if (ctx->server)
+                    ++ctx->server->m_timedOutSends;
                 ilog_warn("[Server] Send operation timeout");
-            }
-            
-            if (ctx->conn) {
-                ctx->conn->releaseOperation(op);
+            } else if (state == iINCOperation::STATE_DONE) {
+                // The client answers with what it took of the frame, or -1 when it refused it
+                xint32 written = -1;
+                iINCTagStruct result = op->resultData();
+                if (ctx->packet && result.getInt32(written) && (written >= 0)
+                    && (static_cast<xsizetype>(written) <= ctx->packet->data.size())) {
+                    if (ctx->probe)
+                        ctx->probe->bytesAcked += static_cast<xint64>(written);
+                } else {
+                    if (ctx->server)
+                        ++ctx->server->m_failedSends;
+                    ilog_warn("[Server] Send refused by the client: ", written);
+                }
             }
         }
         
@@ -388,23 +543,26 @@ private:
     }
 
     void onPacketCompleted() {
-        if (m_inflightPackets > 0) {
-            m_inflightPackets--;
-        }
+        m_lastAckTime = currentTimeMs();
+        m_inflightPackets--;
         tryFillWindow();
     }
 
     int m_numClients;
     PerfOptions m_options;
-    xint64 m_totalBytesSent;
-    xint64 m_startTime;
+    xint64 m_startTime;                         ///< When the transmission started
     xint64 m_lastLogTime;
     iAtomicCounter<int> m_closing;
-    // Owned by the server's thread alone: every signal reaches it through invokeMethod or a
-    // queued AutoConnection, and the I/O-thread send completion hops back the same way.
+    // Changed by the server's thread alone, and read by the IO threads that send the next packet
+    iMutex m_clientsLock;
     std::list<ClientInfo> m_clients;
     xint64 m_bytesAtLastLog;
-    iAtomicCounter<int> m_inflightPackets;
+    iAtomicCounter<int> m_inflightPackets;      ///< Slots of the window taken: packets in flight, and those about to go out
+    iAtomicCounter<xint64> m_lastAckTime;       ///< When a packet was last acknowledged, or handed over as copies nobody acknowledges
+    iAtomicCounter<xint64> m_failedSends;
+    iAtomicCounter<xint64> m_timedOutSends;
+    std::vector<ThreadProbe*> m_probes;         ///< One per IO thread serving a client; the server's thread alone
+    iTimer* m_sampleTimer;
 };
 
 // Client: Receives data from server
@@ -523,7 +681,6 @@ public:
         if (m_server) {
             m_server->beginShutdown();
             m_server->printStats();
-            m_server = IX_NULLPTR;
         }
 
         for (size_t i = 0; i < m_clients.size(); ++i) {
@@ -535,6 +692,13 @@ public:
             client->deleteLater();
         }
         m_clients.clear();
+
+        // Closed now rather than with the application, whose end its IO threads would still run into
+        if (m_server) {
+            m_server->close();
+            m_server->disposeProbes();
+            m_server = IX_NULLPTR;
+        }
 
         ilog_info("====================================================");
 
@@ -566,6 +730,9 @@ static void printIncUsage() {
               "  -i <num>        : inflight packets per client (default 3)\n"
               "  -l <sec>        : log interval (seconds, default 10)\n"
               "  -o <ms>         : send operation timeout (ms, default 50)\n"
+              "  --io-threads <n>: server IO threads (pool size, default 1)\n"
+              "  --cluster <n>   : server IO threads one listener spreads its connections over (default 1)\n"
+              "  --spawn <n>     : connections a server IO thread takes before its listener uses another (default 64)\n"
               "  --no-checksum   : disable checksum verification\n"
               "  --server        : server-only\n"
               "  --client        : client-only\n"
@@ -595,6 +762,9 @@ int test_inc_pref(void (*callback)())
     iString routerListenUrl;  // --router <url>: start router on this address
     iString routerConnectUrl; // -r <url>: client connects via this router
     PerfOptions options;
+    int ioThreads = 0;        // 0 keeps the server's default, as for the two below
+    int clusterThreads = 0;
+    int spawnThreshold = 0;
 
     for (size_t i = 1; i < args.size(); ++i) {
         iString arg = args[i];
@@ -620,6 +790,12 @@ int test_inc_pref(void (*callback)())
             options.logIntervalMs = atoi(args[++i].toUtf8().constData()) * 1000;
         } else if (arg == "-o" && i + 1 < args.size()) {
             options.opTimeoutMs = atoi(args[++i].toUtf8().constData());
+        } else if (arg == "--io-threads" && i + 1 < args.size()) {
+            ioThreads = atoi(args[++i].toUtf8().constData());
+        } else if (arg == "--cluster" && i + 1 < args.size()) {
+            clusterThreads = atoi(args[++i].toUtf8().constData());
+        } else if (arg == "--spawn" && i + 1 < args.size()) {
+            spawnThreshold = atoi(args[++i].toUtf8().constData());
         } else if (arg == "--no-shm") {
             disableShm = true;
         } else if (arg == "--no-checksum") {
@@ -685,6 +861,11 @@ int test_inc_pref(void (*callback)())
         // degrades to a copy, so size the slot to the payload instead
         config.setSharedMemoryBlockSize((xuint32)options.payloadBytes + 1024);
         config.setDisableSharedMemory(disableShm);
+        if (ioThreads > 0) config.setIOThreadPoolSize(ioThreads);
+        if (clusterThreads > 0) config.setClusterThreads(clusterThreads);
+        if (spawnThreshold > 0) config.setClusterSpawnThreshold(spawnThreshold);
+        ilog_info("  Server IO Threads: ", config.ioThreadPoolSize(), ", cluster ", config.clusterThreads(),
+                  ", spawn at ", config.clusterSpawnThreshold());
         server->setConfig(config);
 
         if (!server->start(url)) {

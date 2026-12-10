@@ -86,15 +86,8 @@ iByteArray iUDPClientDevice::readData(xint64 /*maxlen*/, xint64* readErr)
     return iByteArray();
 }
 
-void iUDPClientDevice::receivedData(const iByteArray& data)
+void iUDPClientDevice::receivedMessage(const iINCMessage& msg)
 {
-    if (data.size() < static_cast<xsizetype>(sizeof(iINCMessageHeader))) return;
-
-    iINCMessage msg(INC_MSG_INVALID, 0, 0);
-    xint32 payloadLen = msg.parseHeader(iByteArrayView(data.constData(), sizeof(iINCMessageHeader)));
-    if (payloadLen < 0 || payloadLen > iINCMessageHeader::MAX_MESSAGE_SIZE
-        || static_cast<xint64>(data.size()) < (static_cast<xint64>(sizeof(iINCMessageHeader)) + payloadLen)) return;
-    msg.payload().setData(data.mid(sizeof(iINCMessageHeader), payloadLen));
     IEMIT messageReceived(msg);
 }
 

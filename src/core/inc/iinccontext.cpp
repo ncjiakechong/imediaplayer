@@ -9,7 +9,6 @@
 /// @author  ncjiakechong@gmail.com
 /////////////////////////////////////////////////////////////////
 
-#include <algorithm>
 #include <core/inc/iinccontext.h>
 #include <core/inc/iincoperation.h>
 #include <core/inc/iincmessage.h>
@@ -70,24 +69,20 @@ static bool isTransportFailure(xint32 errorCode)
 
 iINCContext::iINCContext(const iStringView& name, iObject *parent)
     : iObject(iString(name), parent)
-    , m_engine(IX_NULLPTR)
+    , m_engine(new iINCEngine(this))
     , m_connection(IX_NULLPTR)
     , m_ioThread(IX_NULLPTR)
     , m_state(STATE_READY)
-    , m_customState(STATE_READY)
-    , m_connectMode(0)
+    , m_reportedState(STATE_READY)
+    , m_connectPath(PATH_NONE)
     , m_reconnectTimerId(0)
     , m_reconnectAttempts(0)
     , m_connectTimerId(0)
     , m_jitterState(static_cast<xuint32>(iDeadlineTimer::current(PreciseTimer).deadlineNSecs())
                     ^ static_cast<xuint32>(reinterpret_cast<xuintptr>(this)))
-    , m_refused(false)
-    , m_directRefused(false)
 {
     if (0 == m_jitterState) m_jitterState = 0x9E3779B9u;
 
-    // Create engine - each context owns its own engine
-    m_engine = new iINCEngine(this);
     m_engine->initialize();
 }
 
@@ -95,11 +90,8 @@ iINCContext::~iINCContext()
 {
     doClose(STATE_TERMINATED, true);
 
-    if (m_engine) {
-        m_engine->shutdown();
-        delete m_engine;
-        m_engine = IX_NULLPTR;
-    }
+    m_engine->shutdown();
+    delete m_engine;
 }
 
 iINCContext::State iINCContext::state() const
@@ -108,11 +100,7 @@ iINCContext::State iINCContext::state() const
         return m_state;
     }
 
-    if (m_refused) {
-        return m_state;
-    }
-
-    if (!m_routerUrl.isEmpty() && (0x01 == m_connectMode)) {
+    if (routerFallbackDue()) {
         return STATE_CONNECTING;
     }
 
@@ -135,11 +123,26 @@ void iINCContext::setState(State newState)
     }
 
     State current = state();
-    if (current == m_customState) return;
+    if (current == m_reportedState) return;
 
-    State previous = m_customState;
-    m_customState = current;
+    State previous = m_reportedState;
+    m_reportedState = current;
     if (previous != current) { IEMIT stateChanged(previous, current); }
+}
+
+void iINCContext::setConfig(const iINCContextConfig& config)
+{
+    // The handshake and the stream negotiation read it on the IO thread while the connection lives
+    if (m_connection) {
+        ilog_warn("[", objectName(), "] Configuration ignored while connecting or connected; set it before connectTo() or once the connection ended");
+        return;
+    }
+
+    // A context that gave up stays given up under any limits; only connectTo() starts the retries over
+    const State reported = state();
+    m_config = config;
+    if ((STATE_FAILED == reported) || (STATE_TERMINATED == reported))
+        m_reconnectAttempts = m_config.maxReconnectAttempts();
 }
 
 int iINCContext::connectTo(const iStringView& serverUrl, const iStringView& routerUrl)
@@ -157,11 +160,10 @@ int iINCContext::connectTo(const iStringView& serverUrl, const iStringView& rout
 
     m_serverUrl = server;
     m_routerUrl = routerUrl.toString();
-    m_refused = false;
-    m_directRefused = false;
+    m_reconnectAttempts = 0;
 
     // Always start with direct
-    m_connectMode = 0x01;
+    m_connectPath = PATH_TRY_DIRECT;
     return doConnect(m_serverUrl);
 }
 
@@ -221,7 +223,7 @@ int iINCContext::doConnect(const iStringView& url)
 
     iINCHandshakeData localData = handshake->localData();
     localData.nodeName = objectName();
-    localData.targetServer = (m_connectMode & 0x0A) ? m_serverUrl : iString();  // 0x02|0x08 = router modes
+    localData.targetServer = viaRouter() ? m_serverUrl : iString();
     localData.hopCount = 0;
     handshake->setLocalData(localData);
     m_connection->setHandshakeHandler(handshake);
@@ -231,22 +233,21 @@ int iINCContext::doConnect(const iStringView& url)
     // Send handshake message - handshake uses custom binary protocol
     iINCMessage handshakeMsg(INC_MSG_HANDSHAKE, m_connection->connectionId(), m_connection->nextSequence());
     handshakeMsg.payload().setData(handshakeData);
-    iSharedDataPointer<iINCOperation> op = m_connection->sendMessage(handshakeMsg);
-    IX_ASSERT(op);
-    op->ref();
-    m_pendingOps.push_back(op.data());
-    op->setTimeout(m_config.protocolTimeoutMs());
-    op->setFinishedCallback(&iINCContext::onHandshakeTimeout, this);
+    m_handshakeOp = m_connection->sendMessage(handshakeMsg);
+    IX_ASSERT(m_handshakeOp);
+    m_handshakeOp->setTimeout(m_config.protocolTimeoutMs());
+    m_handshakeOp->setFinishedCallback(&iINCContext::onHandshakeTimeout, this);
 
     return INC_OK;
 }
 
 void iINCContext::close()
 {
+    m_reconnectAttempts = m_config.maxReconnectAttempts();
     doClose(STATE_TERMINATED, true);
 }
 
-void iINCContext::doClose(State state, bool sayByebye, xint32 errorCode)
+void iINCContext::doClose(State state, bool sayByebye, xint32 errorCode, xuint32 answer)
 {
     IX_ASSERT(STATE_TERMINATED == state || STATE_FAILED == state);
 
@@ -274,12 +275,12 @@ void iINCContext::doClose(State state, bool sayByebye, xint32 errorCode)
         m_ioThread = IX_NULLPTR;
     }
 
-    while (!m_pendingOps.empty()) {
-        iINCOperation* op = m_pendingOps.back();
-        m_pendingOps.pop_back();
+    // Its callback would come back for a connection that is gone
+    if (m_handshakeOp) {
+        iSharedDataPointer<iINCOperation> op;
+        op.swap(m_handshakeOp);
         op->setFinishedCallback(IX_NULLPTR);
         op->cancel();
-        op->deref();
     }
 
     // Cleanup protocol - delete directly instead of deleteLater
@@ -287,8 +288,13 @@ void iINCContext::doClose(State state, bool sayByebye, xint32 errorCode)
     if (m_connection) {
         iObject::disconnect(m_connection, IX_NULLPTR, this, IX_NULLPTR);
         m_connection->moveToThread(iThread::currentThread());
-        if (sayByebye) m_connection->sendByebye(errorCode);
-        m_connection->close();
+        if (sayByebye) {
+            m_connection->byebye(errorCode, false);
+        } else {
+            // The server closes once it has the answer
+            if (answer) m_connection->sendMessage(iINCMessage(INC_MSG_BYEBYE_ACK, m_connection->connectionId(), answer));
+            m_connection->close();
+        }
         m_connection->deleteLater();
         m_connection = IX_NULLPTR;
     }
@@ -360,7 +366,9 @@ iSharedDataPointer<iINCOperation> iINCContext::pingpong()
 
 void iINCContext::onMessageReceived(iINCConnection* conn, const iINCMessage& msg)
 {
-    if ((msg.type() & 0x1) && (msg.type() != INC_MSG_HANDSHAKE_ACK) && (msg.type() != INC_MSG_STREAM_OPEN_ACK)) return;
+    // Answers belong to their operations, but for those carrying news; one to no BYEBYE ends the connection
+    const bool termination = (INC_MSG_BYEBYE_ACK == msg.type()) && (0 == msg.sequenceNumber());
+    if ((msg.type() & 0x1) && (msg.type() != INC_MSG_HANDSHAKE_ACK) && (msg.type() != INC_MSG_STREAM_OPEN_ACK) && !termination) return;
 
     switch (msg.type()) {
     case INC_MSG_HANDSHAKE_ACK:
@@ -382,15 +390,18 @@ void iINCContext::onMessageReceived(iINCConnection* conn, const iINCMessage& msg
         break;
     }
 
-    case INC_MSG_BYEBYE: {
+    case INC_MSG_BYEBYE:
+    case INC_MSG_BYEBYE_ACK: {
         xint32 errorCode = INC_ERROR_DISCONNECTED;
         if (!msg.payload().getInt32(errorCode)) {
             ilog_notice("[", objectName(), "][", msg.channelID(), "][", msg.sequenceNumber(), "] Malformed BYEBYE");
             break;
         }
         ilog_warn("[", objectName(), "] Server says BYEBYE: ", iINCErrorString(errorCode), " (error ", errorCode, ")");
-        // Closing and rescheduling belong to the context thread
-        invokeMethod(this, &iINCContext::handleByebye, conn, errorCode);
+        // Closing, rescheduling and the answer the server waits for belong to the context thread, which
+        // answers once the connection no longer reaches it: a write that fails cannot take the reason's place
+        const xuint32 answer = (INC_MSG_BYEBYE == msg.type()) ? msg.sequenceNumber() : 0;
+        invokeMethod(this, &iINCContext::handleByebye, conn, errorCode, answer);
         break;
     }
 
@@ -426,40 +437,33 @@ void iINCContext::onHandshakeTimeout(iINCOperation* operation, void* userData)
 
 void iINCContext::handshakeOperationFinished(iSharedDataPointer<iINCOperation> completed)
 {
-    iINCContext* self = this;
-    iINCOperation* operation = completed.data();
-    // Remove from pending operations list and release reference
-    std::list<iINCOperation*>::iterator it = std::find(self->m_pendingOps.begin(), self->m_pendingOps.end(), operation);
-    if (it == self->m_pendingOps.end())
+    // A request that closing or a retry replaced is no concern any more
+    if (completed != m_handshakeOp)
         return;
+    m_handshakeOp.reset();
 
-    self->m_pendingOps.erase(it);
-    operation->deref();
+    if (iINCOperation::STATE_TIMEOUT != completed->getState()) return;
 
-    if (iINCOperation::STATE_TIMEOUT != operation->getState()) return;
-
-    if (!self->m_connection || !self->m_connection->m_handshake
-        || (iINCHandshake::STATE_COMPLETED == self->m_connection->m_handshake->state())) {
+    if (!m_connection || !m_connection->m_handshake
+        || (iINCHandshake::STATE_COMPLETED == m_connection->m_handshake->state())) {
         return;
     }
 
     // Only a lost datagram needs another handshake; a stream would deliver a duplicate.
     // Either way the connect timeout ends an attempt that gets no answer.
-    if (!self->m_connection->m_protocol->device()->isDatagram())
+    if (!m_connection->m_protocol->device()->isDatagram())
         return;
 
-    iByteArray handshakeData = self->m_connection->m_handshake->start();
+    iByteArray handshakeData = m_connection->m_handshake->start();
     IX_ASSERT(!handshakeData.isEmpty());
 
     // Send handshake message - handshake uses custom binary protocol
-    iINCMessage handshakeMsg(INC_MSG_HANDSHAKE, self->m_connection->connectionId(), self->m_connection->nextSequence());
+    iINCMessage handshakeMsg(INC_MSG_HANDSHAKE, m_connection->connectionId(), m_connection->nextSequence());
     handshakeMsg.payload().setData(handshakeData);
-    iSharedDataPointer<iINCOperation> retryOp = self->m_connection->sendMessage(handshakeMsg);
-    IX_ASSERT(retryOp);
-    retryOp->ref();
-    self->m_pendingOps.push_back(retryOp.data());
-    retryOp->setTimeout(self->m_config.protocolTimeoutMs());
-    retryOp->setFinishedCallback(&iINCContext::onHandshakeTimeout, self);
+    m_handshakeOp = m_connection->sendMessage(handshakeMsg);
+    IX_ASSERT(m_handshakeOp);
+    m_handshakeOp->setTimeout(m_config.protocolTimeoutMs());
+    m_handshakeOp->setFinishedCallback(&iINCContext::onHandshakeTimeout, this);
 }
 
 void iINCContext::handleHandshakeAck(iINCConnection* conn, const iINCMessage& msg)
@@ -508,8 +512,8 @@ void iINCContext::handshakeCompleted(iINCConnection* conn)
         return;
 
     // The path that answered is the one reconnecting keeps using
-    if (m_connectMode == 0x01) m_connectMode = 0x04;
-    else if (m_connectMode == 0x02) m_connectMode = 0x08;
+    if (PATH_TRY_DIRECT == m_connectPath) m_connectPath = PATH_DIRECT;
+    else if (PATH_TRY_ROUTER == m_connectPath) m_connectPath = PATH_ROUTER;
     setState(STATE_CONNECTED);
 }
 
@@ -519,11 +523,17 @@ void iINCContext::handleStreamOpenAck(iINCConnection* conn, const iINCMessage& m
     iINCTagStruct result;
     result.setData(msg.payload().data());
     xuint32 channelId = 0;
+    if (!result.getUint32(channelId))
+        return;
+
+    // The answer reached the stream that asked on the context thread first, where it registers the channel
+    invokeMethod(this, &iINCContext::releaseUnclaimedChannel, conn, channelId);
+
     bool negotiation = false;
     xuint16 type = 0;
     iByteArray shmName;
     xint32 shmSize = 0;
-    if (conn->mempool() || !result.getUint32(channelId) || !result.getBool(negotiation) || !negotiation
+    if (conn->mempool() || !result.getBool(negotiation) || !negotiation
         || !result.getUint16(type) || (0 == type) || !result.getBytes(shmName) || !result.getInt32(shmSize))
         return;
 
@@ -542,6 +552,16 @@ void iINCContext::handleStreamOpenAck(iINCConnection* conn, const iINCMessage& m
                 "] Create mempool with type:", type, " name:", useName, " size:", useSize);
     iMemPool* memPool = iMemPool::create(objectName().toUtf8().constData(), useName.constData(), static_cast<MemType>(type), useSize, true, m_config.sharedMemoryBlockSize());
     conn->enableMempool(iSharedDataPointer<iMemPool>(memPool));
+}
+
+void iINCContext::releaseUnclaimedChannel(iINCConnection* conn, xuint32 channelId)
+{
+    // A closed connection took its channels along
+    if ((conn != m_connection) || (STATE_CONNECTED != m_state) || conn->isChannelAllocated(channelId))
+        return;
+
+    ilog_debug("[", objectName(), "][", channelId, "] No stream waits for the channel any more");
+    conn->m_protocol->forwardMessage(iINCMessage(INC_MSG_STREAM_CLOSE, channelId, conn->nextSequence()));
 }
 
 void iINCContext::handleEvent(iINCConnection*, const iINCMessage& msg)
@@ -563,28 +583,31 @@ void iINCContext::handleEvent(iINCConnection*, const iINCMessage& msg)
     IEMIT eventReceived(eventName, version, data);
 }
 
-void iINCContext::handleByebye(iINCConnection* conn, xint32 errorCode)
+void iINCContext::handleByebye(iINCConnection* conn, xint32 errorCode, xuint32 answer)
 {
     if (conn != m_connection)
         return;
 
     if (isFinalRefusal(errorCode))
         noteFinalRefusal(errorCode);
-    doClose(STATE_FAILED);
+    doClose(STATE_FAILED, false, INC_OK, answer);
     scheduleReconnect();
 }
 
 void iINCContext::noteFinalRefusal(xint32 errorCode)
 {
     // connectTo() promises the router once the direct path fails; the router may answer differently
-    if (!m_routerUrl.isEmpty() && (0x01 == m_connectMode)) {
+    if (routerFallbackDue()) {
         ilog_warn("[", objectName(), "] Server refused this client (error ", errorCode, "), trying the router");
-        m_directRefused = true;
+        // The retries left go to the router alone. Without any, the router still gets the attempt
+        // promised, and as nothing is retried after it, the direct path is not tried again either
+        if (m_config.autoReconnect() && (m_reconnectAttempts < m_config.maxReconnectAttempts()))
+            m_connectPath = PATH_ROUTER;
         return;
     }
 
     ilog_error("[", objectName(), "] Server refused this client (error ", errorCode, "), not reconnecting");
-    m_refused = true;
+    m_reconnectAttempts = m_config.maxReconnectAttempts();
 }
 
 xint64 iINCContext::nextReconnectDelay()
@@ -614,13 +637,9 @@ void iINCContext::scheduleReconnect()
         m_reconnectTimerId = 0;
     }
 
-    if (m_refused) {
-        return;
-    }
-
     do {
         // force to try router url
-        if (!m_routerUrl.isEmpty() && (0x01 == m_connectMode)) {
+        if (routerFallbackDue()) {
             break;
         }
 
@@ -642,6 +661,7 @@ void iINCContext::scheduleReconnect()
 bool iINCContext::event(iEvent* e)
 {
     do {
+        // The type goes first: the constructor's engine sends ChildAdded here before the timer ids are set
         if (e->type() != iEvent::Timer) break;
 
         iTimerEvent* te = static_cast<iTimerEvent*>(e);
@@ -662,11 +682,14 @@ bool iINCContext::event(iEvent* e)
         m_reconnectTimerId = 0;
         ++m_reconnectAttempts;
 
-        // switch to next url; a direct path that refused for good is not tried again
-        if (!(m_connectMode & 0x0C) && !m_routerUrl.isEmpty() && !((0x02 == m_connectMode) && m_directRefused)) {
-            m_connectMode ^= 0x03;  // toggle: 0x01 <-> 0x02
+        // Until a path answers, the attempts take turns; a direct path that refused for good is not tried again
+        if (!m_routerUrl.isEmpty()) {
+            if (PATH_TRY_DIRECT == m_connectPath)
+                m_connectPath = PATH_TRY_ROUTER;
+            else if (PATH_TRY_ROUTER == m_connectPath)
+                m_connectPath = PATH_TRY_DIRECT;
         }
-        iString url = (m_connectMode & 0x0A) ? m_routerUrl : m_serverUrl;  // 0x02|0x08 = router
+        iString url = viaRouter() ? m_routerUrl : m_serverUrl;
         ilog_info("[", objectName(), "] Attempting reconnection to ", url, " ", m_reconnectAttempts, " times");
         if (doConnect(url) != INC_OK) {
             scheduleReconnect();

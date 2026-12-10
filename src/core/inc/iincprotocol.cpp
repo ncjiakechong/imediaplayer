@@ -50,16 +50,15 @@ public:
 iINCProtocol::iINCProtocol(iINCDevice* device, bool passthrough, iObject* parent)
     : iObject(parent)
     , m_device(device)
-    , m_seqCounter(1)
     , m_isPassthrough(passthrough)
-    , m_cachedPeerMemFd(-1)
+    , m_seqCounter(1)
+    , m_opPool(new iINCOperationPool(128))
     , m_partialSendOffset(0)
     , m_writeBlockedSince(0)
-    , m_writeClosing(false)
-    , m_writeShut(false)
+    , m_writeState(WRITE_OPEN)
     , m_channelFilter(IX_NULLPTR)
     , m_channelFilterOwner(IX_NULLPTR)
-    , m_opPool(new iINCOperationPool(128))
+    , m_cachedPeerMemFd(-1)
     , m_deleteGuard(IX_NULLPTR)
 {
     IX_ASSERT(device != IX_NULLPTR);
@@ -79,7 +78,9 @@ iINCProtocol::~iINCProtocol()
 
     iObject::disconnect(m_device, IX_NULLPTR, this, IX_NULLPTR);
 
-    // Cancel all pending operations
+    // Cancel all pending operations; a callback that sends again gets a failed operation, not one
+    // this loop would cancel in turn
+    m_writeState = WRITE_ABORTED;
     while (!m_operations.empty()) {
         OperationsMap::iterator it = m_operations.begin();
         iINCOperation* op = it->second;
@@ -197,7 +198,7 @@ void iINCProtocol::sendMessageImpl(iINCMessage msg, iSharedDataPointer<iINCOpera
     // The channel and operation tables belong to this thread, so a message is checked against them
     // only here; a request repeating a sequence in flight would leave the operation waiting for it unanswered
     xint32 refusal = INC_OK;
-    if (m_writeClosing)
+    if (WRITE_OPEN != m_writeState)
         refusal = INC_ERROR_DISCONNECTED;
     else if (filtered && m_channelFilter && !m_channelFilter(m_channelFilterOwner, msg.channelID()))
         refusal = INC_ERROR_CHANNEL;
@@ -254,17 +255,6 @@ iByteArray iINCProtocol::acquireBuffer(iMemPool* pool, xsizetype size)
     // A new block is unreferenced; the array takes the only reference.
     iByteArray::DataPointer view(static_cast<iTypedArrayData<char>*>(block), data, size);
     return iByteArray(view);
-}
-
-void iINCProtocol::sendByebye(xuint32 channel, xint32 errorCode)
-{
-    if (!m_device || !m_device->isOpen())
-        return;
-
-    iINCMessage byebye(INC_MSG_BYEBYE, channel, 0);
-    byebye.setFlags(INC_MSG_FLAG_NOACK);
-    byebye.payload().putInt32(errorCode);
-    sendMessage(byebye);
 }
 
 iSharedDataPointer<iINCOperation> iINCProtocol::sendBinaryData(xuint32 channel, bool broadcast, xint64 pos, const iByteArray& data)
@@ -364,16 +354,15 @@ void iINCProtocol::setChannelFilter(ChannelFilter filter, void* owner)
 
 void iINCProtocol::closeWrite()
 {
-    if (m_writeClosing)
+    if (WRITE_OPEN != m_writeState)
         return;
 
     // The half-closed connection still reads: the peer's FIN ends it, and unread input would turn the close into a reset
-    m_writeClosing = true;
-    m_device->configEventAbility(true, !m_sendQueue.empty());
-    if (m_sendQueue.empty()) {
-        m_writeShut = true;
+    const bool draining = !m_sendQueue.empty();
+    m_writeState = draining ? WRITE_DRAINING : WRITE_SHUT;
+    m_device->configEventAbility(true, draining);
+    if (!draining)
         m_device->shutdownWrite();
-    }
 }
 
 /// Callback for memory export revoke notification
@@ -451,6 +440,10 @@ void iINCProtocol::onMessageReceived(const iINCMessage& msg)
         }
     }
 
+    // Once the write side closed, as after a BYEBYE, no more work is taken; only the peer's answer is awaited
+    if ((WRITE_OPEN != m_writeState) && (INC_MSG_BYEBYE != msg.type()) && (INC_MSG_BYEBYE_ACK != msg.type()))
+        return;
+
     if (m_isPassthrough) {
         IEMIT messageReceived(msg);
     } else if (msg.type() == INC_MSG_BINARY_DATA) {
@@ -475,12 +468,16 @@ void iINCProtocol::processBinaryDataMessage(const iINCMessage& msg)
 
 void iINCProtocol::cancelAllOperations(int errorCode)
 {
+    // Nothing is taken or written from here on: a callback below that sends again, as one
+    // refilling a window of requests does, gets a failed operation at once. Accepted, its
+    // operation would be the next this loop cancels, and the loop would go on for as long as the
+    // callback sends.
+    m_writeState = WRITE_ABORTED;
     while (!m_sendQueue.empty()) m_sendQueue.pop();
     m_partialSendOffset = 0;
     m_writeBlockedSince = 0;
 
-    // Cancel all pending operations so callers are not left waiting forever.
-    // Called from iINCConnection::close() when the connection is shutting down.
+    // Called from iINCConnection::close(), so that no caller is left waiting
     DeleteGuard guard(this);
     while (!m_operations.empty()) {
         OperationsMap::iterator it = m_operations.begin();
@@ -515,8 +512,8 @@ void iINCProtocol::onReadyWrite()
             m_writeBlockedSince = 0;
             m_device->configEventAbility(true, false);
             // The FIN goes out behind everything queued before closeWrite()
-            if (m_writeClosing && !m_writeShut) {
-                m_writeShut = true;
+            if (WRITE_DRAINING == m_writeState) {
+                m_writeState = WRITE_SHUT;
                 m_device->shutdownWrite();
             }
             return;

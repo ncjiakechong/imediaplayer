@@ -28,6 +28,7 @@
 
 #include <core/global/imacro.h>
 #include <core/thread/iatomiccounter.h>
+#include <core/utils/istring.h>
 
 namespace iShell {
 
@@ -90,6 +91,25 @@ public:
             d.operationsTimeout  = operationsTimeout  - prev.operationsTimeout;
             return d;
         }
+
+        /// Adds the counters of other, keeping the higher queue peak instead of a sum
+        void accumulate(const Snapshot& other) {
+            messagesSent       += other.messagesSent;
+            messagesReceived   += other.messagesReceived;
+            bytesSent          += other.bytesSent;
+            bytesReceived      += other.bytesReceived;
+            binaryFramesSent   += other.binaryFramesSent;
+            binaryFramesRecv   += other.binaryFramesRecv;
+            binaryFramesInvalid        += other.binaryFramesInvalid;
+            binaryFramesUnknownChannel += other.binaryFramesUnknownChannel;
+            sendQueueDrops     += other.sendQueueDrops;
+            sendQueuePeak      = (other.sendQueuePeak > sendQueuePeak) ? other.sendQueuePeak : sendQueuePeak;
+            shmHits            += other.shmHits;
+            shmMisses          += other.shmMisses;
+            operationsCreated  += other.operationsCreated;
+            operationsCompleted+= other.operationsCompleted;
+            operationsTimeout  += other.operationsTimeout;
+        }
     };
 
     iINCMetrics() { reset(); }
@@ -117,6 +137,25 @@ public:
 
     /// Messages received so far, without copying the other counters
     xuint64 messagesReceived() const { return m_messagesReceived.value(); }
+
+    /// Takes over every counter of a snapshot, for counters a thread publishes to the others
+    void store(const Snapshot& s) {
+        m_messagesSent       = s.messagesSent;
+        m_messagesReceived   = s.messagesReceived;
+        m_bytesSent          = s.bytesSent;
+        m_bytesReceived      = s.bytesReceived;
+        m_binaryFramesSent   = s.binaryFramesSent;
+        m_binaryFramesRecv   = s.binaryFramesRecv;
+        m_binaryFramesInvalid        = s.binaryFramesInvalid;
+        m_binaryFramesUnknownChannel = s.binaryFramesUnknownChannel;
+        m_sendQueueDrops     = s.sendQueueDrops;
+        m_sendQueuePeak      = s.sendQueuePeak;
+        m_shmHits            = s.shmHits;
+        m_shmMisses          = s.shmMisses;
+        m_operationsCreated  = s.operationsCreated;
+        m_operationsCompleted= s.operationsCompleted;
+        m_operationsTimeout  = s.operationsTimeout;
+    }
 
     /// Reset all counters to zero
     void reset() {
@@ -173,6 +212,23 @@ private:
     iAtomicCounter<xuint64> m_operationsTimeout;
 
     IX_DISABLE_COPY(iINCMetrics)
+};
+
+/// Counters of the connections of one or more IO threads, as iINCServer::dumpMetrics() reports them
+struct iINCMetricsTally
+{
+    iINCMetricsTally() : connections(0) {}
+
+    /// Adds the counters of connections, the highest queue peak in place of a sum
+    void add(const iINCMetrics::Snapshot& snapshot, xuint64 count = 1)
+    {
+        totals.accumulate(snapshot);
+        connections += count;
+    }
+
+    iINCMetrics::Snapshot totals;
+    xuint64 connections;
+    iString detail;     ///< One line per connection, when asked for
 };
 
 } // namespace iShell

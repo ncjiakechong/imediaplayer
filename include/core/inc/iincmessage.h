@@ -39,7 +39,8 @@ enum iINCMessageType {
     INC_MSG_BINARY_DATA_ACK = ((1 + 8) << 1) + 1, ///< Binary data with optional SHM reference acknowledgement
     INC_MSG_PING            = ((1 + 9) << 1),     ///< Keepalive ping
     INC_MSG_PONG            = ((1 + 9) << 1) + 1, ///< Keepalive pong
-    INC_MSG_BYEBYE          = ((1 + 10) << 1)     ///< Sender closes the connection; payload: int32 error code
+    INC_MSG_BYEBYE          = ((1 + 10) << 1),    ///< Sender closes the connection once it is answered; payload: int32 error code
+    INC_MSG_BYEBYE_ACK      = ((1 + 10) << 1) + 1 ///< Answers the BYEBYE of its sequence, carrying nothing; of sequence 0, the sender ends the connection at once, answered by nothing; payload: int32 error code
 };
 
 /// @brief Message flags for binary data transfer

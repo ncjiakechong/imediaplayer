@@ -14,11 +14,7 @@
 #ifndef IINCSERVER_H
 #define IINCSERVER_H
 
-#include <map>
 #include <vector>
-#if __cplusplus >= 201103L
-#include <unordered_map>
-#endif
 
 #include <core/inc/iincserverconfig.h>
 #include <core/inc/iincconnection.h>
@@ -34,6 +30,7 @@ class iINCEngine;
 class iINCDevice;
 class iINCServer;
 class iINCSupervisor;
+class iINCThreadPool;
 
 class IX_CORE_EXPORT _iINCPStream : public iINCChannel
 {
@@ -61,9 +58,20 @@ private:
 ///
 /// @par Threading
 /// - listenOn(), close() and setConfig() belong to the thread that owns the server, and all
-///   signals are delivered there.
-/// - The handle*() and onConnection*() overrides run on the IO thread, which is the owner
-///   thread when the IO thread is disabled; connection() is only available there.
+///   signals are delivered there. A connection a signal carries is meant for receivers living on
+///   that thread: it stays valid there until clientDisconnected() for it has been delivered, or
+///   close() was called. A receiver on another thread gets it queued, by when it may be gone.
+/// - Every connection lives on one IO thread for good, and its handle*() and onConnection*()
+///   overrides run there; without IO threads that is the owner thread. Each listener accepts on
+///   a thread of its own and may spread its connections over more (see the threading settings of
+///   iINCServerConfig). With more than one IO thread, the overrides for different connections
+///   run concurrently, so any state they share needs its own synchronization.
+/// - close() ends the IO threads first; onConnectionClosed() then runs on the calling thread for
+///   the connections still open, while no IO thread runs any more.
+/// - Signals end with the listening session: once close() has begun, none of the session is
+///   emitted, not even one its IO threads queued before, and the connections close() ends get no
+///   clientDisconnected(). Every connection known from a signal is gone after close().
+/// - connection() finds the connections of the calling IO thread only.
 /// - sendMethodReply(), sendBinaryReply(), sendBinaryData(), broadcastEvent(), acquireBuffer()
 ///   and dumpMetrics() may be called from any thread while the server is listening; close()
 ///   must not run concurrently with them.
@@ -73,19 +81,21 @@ private:
 /// iINCServerConfig::handshakeTimeoutMs(), then established. Pending and established
 /// connections have separate limits, and stream and datagram connections are counted apart.
 /// Established connections that stay quiet are pinged (iINCServerConfig::clientTimeoutMs()).
-/// A connection refused at its handshake, or closed because its handshake took too long, it
-/// stopped answering or it broke the protocol, is told why with an INC_MSG_BYEBYE first (see
-/// iINCConnection::byebye()). One refused right at accept, or one that stopped reading, is
-/// closed without a BYEBYE. A client that says BYEBYE itself is closed at once, also during its
+/// A connection refused at its handshake is told why with an INC_MSG_BYEBYE, which the client
+/// answers before both close (see iINCConnection::byebye()); meanwhile neither its handshake
+/// deadline nor keepalive ends it. One closed because its handshake took too long, it stopped
+/// answering or it broke the protocol is told why in an INC_MSG_BYEBYE_ACK of sequence 0 and
+/// closed at once. One refused right at accept, or one that stopped reading, is closed without a
+/// word. A client that says BYEBYE itself is answered and closed at once, also during its
 /// handshake, so a datagram client frees its slot without waiting for clientTimeoutMs().
 /// clientConnected() fires at accept, clientReady() once the handshake was admitted; allocate
-/// per-client resources at clientReady().
+/// per-client resources at clientReady(), and free them at clientDisconnected() or close().
 ///
 /// @par Performance Features:
 /// - **Asynchronous**: Non-blocking event-driven architecture
 /// - **Shared Memory**: iINCStream for efficient large data transfer
-/// - **Lock-Free**: No locks; connection state belongs to the IO thread, and calls from other
-///   threads reach it as queued work
+/// - **Lock-Free**: No locks; a connection's state belongs to its IO thread, calls from other
+///   threads reach it as queued work, and the IO threads share only atomic counts
 class IX_CORE_EXPORT iINCServer : public iObject
 {
     IX_OBJECT(iINCServer)
@@ -105,24 +115,29 @@ public:
     int listenOn(const iStringView& url);
 
     /// Stop server and close all connections
+    /// @note A handler that close() runs cannot close the server again or listen anew: close() then
+    ///       returns at once, and listenOn() fails with INC_ERROR_INVALID_STATE until the outer
+    ///       close() has returned
     void close();
 
-    /// Check if server is listening
-    bool isListening() const { return m_listening; }
+    /// Check if server is listening; false from the moment close() begins
+    bool isListening() const { return STATE_LISTENING == m_state; }
 
     /// Set server configuration
     /// @param config Configuration object
-    /// @note Ignored while listening, since the IO thread reads it; call before listenOn()
+    /// @note Ignored while listening or closing, since the IO threads read it; call before listenOn()
     void setConfig(const iINCServerConfig& config);
 
-    /// Get connection by ID; IO thread only
+    /// Get a connection of the calling IO thread by ID
     /// @param connId Connection identifier
-    /// @return Connection object, or nullptr if not found or called from another thread
+    /// @return Connection object, or nullptr if not found or served by another thread
     iINCConnection* connection(xuint32 connId) const;
 
     /// Format aggregated metrics from all connection protocols
     /// @param perConnection If true, also include per-connection breakdown
-    /// @note Off the IO thread this blocks until the IO thread has collected the metrics
+    /// @note Off the IO threads this blocks until each of them has collected the metrics of its
+    ///       connections. An IO thread does not wait for the others: it takes the counters they
+    ///       published at most a second ago, and lists only its own connections.
     iString dumpMetrics(bool perConnection = false) const;
 
 // signals:
@@ -192,8 +207,8 @@ protected:
     /// is counted in dumpMetrics(), and the reason only logged, at a bounded rate
     void refuseHandshake(iINCConnection* conn, xint32 errorCode, const iString& reason);
 
-    /// Ends a connection that broke the protocol with a BYEBYE of INC_ERROR_PROTOCOL_ERROR,
-    /// counted and logged like refuseHandshake()
+    /// Ends a connection that broke the protocol at once, telling it INC_ERROR_PROTOCOL_ERROR (see
+    /// iINCConnection::byebye()), counted and logged like refuseHandshake()
     void closeOnViolation(iINCConnection* conn, const iString& reason);
 
     /// Override this to handle subscription requests
@@ -213,18 +228,29 @@ protected:
     ///       data() writes the shared block in place. After sending, data() copies it first.
     iByteArray acquireBuffer(xsizetype size);
 
-    iThread* ioThread() const { return m_ioThread; }
+    /// The IO thread the first listener accepts on, or null without IO threads
+    iThread* ioThread() const;
     iINCEngine* engine() const { return m_engine; }
 
 private:
-    void handleCustomer(xintptr action);
-    iString collectMetrics(bool perConnection) const;
-    void handleListenersLost(xuint32 session, xint32 errorCode);
-    void expireHandshake(xuint32 connId);
-    void checkLiveness();
-    void handleNewConnection(iINCDevice* clientDevice);
+    /// A listener of a listening session failed for good; the session closes once none is left
+    void onListenerRetired(xuint32 session, xint32 errorCode);
+    /// Sets up a connection for a device the supervisor of the calling IO thread admitted
+    void attachConnection(iINCSupervisor* supervisor, iINCDevice* clientDevice, xuint32 connId);
+    /// The next connection or channel ID, never 0, which stands for none; any thread
+    xuint32 nextId();
     void onClientDisconnected(iINCConnection* conn);
-    void notifyClientDisconnected(iSharedPtr<iObject> connection);
+    /// What an IO thread tells the owner thread about a connection: each emits its signal there,
+    /// unless the session that told it has closed since
+    void notifyClientConnected(xuint32 session, iINCConnection* conn);
+    void notifyClientReady(xuint32 session, iINCConnection* conn);
+    void notifyClientDisconnected(xuint32 session, iSharedPtr<iObject> connection);
+    void notifyStreamOpened(xuint32 session, iINCConnection* conn, xuint32 channelId, iString name, xuint32 mode);
+    void notifyStreamClosed(xuint32 session, iINCConnection* conn, xuint32 channelId);
+    /// Whether a notice from that session is still delivered; owner thread
+    bool isCurrentSession(xuint32 session) const { return (STATE_LISTENING == m_state) && (session == m_listenSession); }
+    /// Session of the IO thread serving a connection, or 0 once it was released; call on that thread
+    static xuint32 sessionOf(const iINCConnection* conn);
     void dispatchConnectionMessage(iINCConnection* conn, const iINCMessage& msg);
     void replyMethod(iINCConnection* conn, xuint32 seqNum, xint32 errorCode, const iByteArray& result);
     void handleHandshake(iINCConnection* conn, const iINCMessage& msg);
@@ -236,26 +262,31 @@ private:
     void onConnectionBinaryData(iINCConnection* conn, xuint32 channelId, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data);
     void onConnectionErrorOccurred(iINCConnection* conn, xint32 errorCode);
 
-    bool            m_listening;
-    xuint32         m_listenSession;    ///< Counts listenOn() calls, so stale notices of a closed session are ignored
-    iINCServerConfig m_config;          ///< Server configuration
-    iINCEngine*     m_engine;           ///< Owned engine instance
-    iThread*        m_ioThread;         ///< Thread for handling I/O operations
-    iINCSupervisor* m_supervisor;       ///< Admission and liveness of this listening session; lives on the IO thread
-    iAtomicCounter<xuint32> m_nextChannelId;    ///< Global channel ID generator (server-wide unique, thread-safe atomic)
-    std::vector<iINCDevice*> m_listenDevices;  ///< Listening sockets in ioThread
+    /// What the owner thread lets happen next: listenOn() only when not listening, close() only once
+    enum State {
+        STATE_NOT_LISTENING,
+        STATE_LISTENING,
+        STATE_CLOSING       ///< close() runs, maybe in a handler of its own that calls back into the server
+    };
 
-    // Connection tracking
-    #if __cplusplus >= 201103L
-    typedef std::unordered_map<xuint32, iINCConnection*> ConnectionMap;
-    #else
-    typedef std::map<xuint32, iINCConnection*> ConnectionMap;
-    #endif
-    ConnectionMap m_connections;  ///< work in ioThread
+    State           m_state;
+    xuint32         m_listenSession;    ///< Number of the session listenOn() starts, never 0; close() moves it on, so what a closed session left queued is dropped
+    int             m_liveListeners;    ///< Listeners of the session still serving; owner thread only
+    iINCServerConfig m_config;          ///< Server configuration
+    iINCEngine* const m_engine;         ///< Owned engine instance
+    iINCThreadPool* m_pool;             ///< IO threads of the listening session, each running the supervisor of its connections
+
+    /// Kinds of events counted for dumpMetrics(): those iINCSupervisor::Event lists, which the constructor checks
+    enum { EVENT_KINDS = 20 };
+    iAtomicCounter<xuint64> m_events[EVENT_KINDS];  ///< Events of the session counted for dumpMetrics(); the IO threads count, listenOn() zeroes
+    iAtomicCounter<xuint32> m_idCounter;        ///< Numbers connections and channels alike, through nextId()
+    std::vector<iINCDevice*> m_listenDevices;  ///< Listening sockets, each on the IO thread it accepts on
 
     iSharedDataPointer<iMemPool> m_globalPool;
 
     friend class _iINCPStream;
+    friend class iINCSupervisor;
+    friend class iINCRouter;
     IX_DISABLE_COPY(iINCServer)
 };
 

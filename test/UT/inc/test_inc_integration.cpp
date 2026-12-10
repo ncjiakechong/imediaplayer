@@ -2177,8 +2177,10 @@ TEST_P(INCIntegrationTest, RapidConnectDisconnect) {
     for (int i = 0; i < iterations; i++) {
         ASSERT_TRUE(connectClient());
         
+        // Waited out: the TERMINATED it reports completes the step before the worker does, and a
+        // completion arriving after connectClient() reset the flags would end its wait at once
         helper->testCompleted = false;
-        iObject::invokeMethod(worker, &INCTestWorker::testDisconnect);
+        iObject::invokeMethod(worker, &INCTestWorker::testDisconnect, BlockingQueuedConnection);
         ASSERT_TRUE(helper->waitForCondition(2000));
         
         iThread::msleep(50);  // Brief pause between iterations
@@ -2212,9 +2214,9 @@ TEST_P(INCIntegrationTest, ReconnectAfterDisconnection) {
     ASSERT_TRUE(startServer());
     ASSERT_TRUE(connectClient());
 
-    // Disconnect
+    // Disconnect, waited out as in RapidConnectDisconnect
     helper->testCompleted = false;
-    iObject::invokeMethod(worker, &INCTestWorker::testDisconnect);
+    iObject::invokeMethod(worker, &INCTestWorker::testDisconnect, BlockingQueuedConnection);
     ASSERT_TRUE(helper->waitForCondition(2000));
 
     // Reconnect

@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <algorithm>
 #include <cstring>
 #include <netdb.h>
 #include <net/if.h>
@@ -35,6 +36,7 @@
 namespace iShell {
 
 const char* iRtpDevice::SCHEME = "rtp";
+// A source's stream is put back together up to this much, so a hostile one cannot exhaust memory
 static const xsizetype kMaxReassemblyBytes = 16 * 1024 * 1024;
 
 static bool sameHostAddress(const struct sockaddr* a, const struct sockaddr* b)
@@ -180,11 +182,6 @@ iRtpDevice::iRtpDevice(Role role, iObject* parent)
     , m_txSeq(static_cast<xuint16>(iRtpRandom32()))
     , m_txTimestamp(iRtpRandom32())
     , m_maxPayload(1200)
-    , m_txPacketIndex(0)
-    , m_txMessageSize(0)
-    , m_rxTimestamp(0)
-    , m_rxExpectSeq(0)
-    , m_rxHave(false)
 {
 }
 
@@ -375,14 +372,16 @@ xint64 iRtpDevice::writeData(const iByteArray& data)
     return -1;
 }
 
-xint64 iRtpDevice::sendDatagram(const iByteArray& data)
+xint64 iRtpDevice::sendDatagram(const struct iovec* iov, int count)
 {
-    ssize_t n;
-    if (m_isConnected) {
-        n = ::send(m_sockfd, data.constData(), data.size(), 0);
-    } else {
+    struct msghdr msgh;
+    std::memset(&msgh, 0, sizeof(msgh));
+    msgh.msg_iov = const_cast<struct iovec*>(iov);
+    msgh.msg_iovlen = count;
+
+    struct sockaddr_storage ss;
+    if (!m_isConnected) {
         bool v6 = m_peerAddr.contains(":");
-        struct sockaddr_storage ss;
         std::memset(&ss, 0, sizeof(ss));
         socklen_t slen;
         if (v6) {
@@ -398,9 +397,11 @@ xint64 iRtpDevice::sendDatagram(const iByteArray& data)
             if (m_peerAddr.isEmpty() || ::inet_pton(AF_INET, m_peerAddr.toUtf8().constData(), &s4->sin_addr) != 1) return -1;
             slen = sizeof(struct sockaddr_in);
         }
-        n = ::sendto(m_sockfd, data.constData(), data.size(), 0, reinterpret_cast<struct sockaddr*>(&ss), slen);
+        msgh.msg_name = &ss;
+        msgh.msg_namelen = slen;
     }
 
+    const ssize_t n = ::sendmsg(m_sockfd, &msgh, 0);
     if (n >= 0) return static_cast<xint64>(n);
     const int error = errno;
     if (error == EAGAIN || error == EWOULDBLOCK) return 0;
@@ -408,12 +409,16 @@ xint64 iRtpDevice::sendDatagram(const iByteArray& data)
     return -1;
 }
 
-xint64 iRtpDevice::sendToClient(const void* clientSockaddr, const iByteArray& data)
+xint64 iRtpDevice::sendToClient(const void* clientSockaddr, const struct iovec* iov, int count)
 {
     const struct sockaddr_storage* ss = static_cast<const struct sockaddr_storage*>(clientSockaddr);
-    socklen_t slen = (ss->ss_family == AF_INET6) ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
-    ssize_t n = ::sendto(m_sockfd, data.constData(), data.size(), 0,
-                         reinterpret_cast<const struct sockaddr*>(ss), slen);
+    struct msghdr msgh;
+    std::memset(&msgh, 0, sizeof(msgh));
+    msgh.msg_name = const_cast<struct sockaddr_storage*>(ss);
+    msgh.msg_namelen = (ss->ss_family == AF_INET6) ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+    msgh.msg_iov = const_cast<struct iovec*>(iov);
+    msgh.msg_iovlen = count;
+    const ssize_t n = ::sendmsg(m_sockfd, &msgh, 0);
     if (n >= 0) return static_cast<xint64>(n);
     const int error = errno;
     if (error == EAGAIN || error == EWOULDBLOCK) return 0;
@@ -432,63 +437,79 @@ void iRtpDevice::removeClient(iRtpClientDevice* client)
     eventAbilityUpdate();
 }
 
-void iRtpDevice::buildPackets(const iINCMessage& msg, xuint32 ssrc, xuint16& seq,
-                              xuint32 timestamp, xsizetype maxPayload,
-                              std::vector<iByteArray>& out)
+xint64 iRtpDevice::sendFragments(Fragments& tx, const iINCMessage& msg, xuint32 ssrc, xuint16& seq,
+                                 xuint32& timestamp, const void* client)
 {
-    iINCMessageHeader hdr = msg.header();
+    const iINCMessageHeader header = msg.header();
     const iByteArray& payload = msg.payload().data();
-
-    iByteArray wire;
-    wire.reserve(static_cast<xsizetype>(sizeof(hdr)) + payload.size());
-    wire.append(reinterpret_cast<const char*>(&hdr), static_cast<xsizetype>(sizeof(hdr)));
-    if (!payload.isEmpty()) {
-        wire.append(payload);
+    const xsizetype headerSize = static_cast<xsizetype>(sizeof(header));
+    const xsizetype total = headerSize + payload.size();
+    // Only the message in progress resumes; another one, which a caller can only pass after closing
+    // the device, starts over rather than be read from an offset into a message it is not
+    if (tx.active && ((tx.total != total) || (tx.message != msg.sequenceNumber())))
+        tx.active = false;
+    if (!tx.active) {
+        tx.offset = 0;
+        tx.total = total;
+        tx.message = msg.sequenceNumber();
+        tx.maxPayload = (m_maxPayload > 0) ? m_maxPayload : 1200;
+        tx.timestamp = timestamp++;
+        tx.seq = seq;
+        // All of its sequence numbers are taken now, so a fragment sent again keeps its own
+        seq = static_cast<xuint16>(seq + (tx.total + tx.maxPayload - 1) / tx.maxPayload);
+        tx.active = true;
     }
 
-    const xsizetype total = wire.size();
-    if (maxPayload <= 0) maxPayload = 1200;
-    xsizetype off = 0;
-    do {
-        xsizetype len = (total - off > maxPayload) ? maxPayload : (total - off);
-        bool last = (off + len >= total);
-
+    while (tx.offset < tx.total) {
+        const xsizetype end = std::min(tx.offset + tx.maxPayload, tx.total);
         iRtpHeader rh;
         rh.payloadType = 96;
-        rh.sequenceNumber = seq++;
-        rh.timestamp = timestamp;
+        rh.sequenceNumber = tx.seq;
+        rh.timestamp = tx.timestamp;
         rh.ssrc = ssrc;
-        rh.marker = last;
+        rh.marker = (end == tx.total);
 
-        iRtpPacket pkt(rh, wire.mid(off, len));
-        out.push_back(pkt.encode());
-        off += len;
-    } while (off < total);
+        // The fragment's share of [INC header][payload] goes out where it lies, behind its RTP header
+        char rtpHeader[iRtpPacket::MaxHeaderSize];
+        struct iovec iov[3];
+        int count = 0;
+        iov[count].iov_base = rtpHeader;
+        iov[count].iov_len = static_cast<size_t>(iRtpPacket::writeHeader(rh, rtpHeader));
+        ++count;
+        xsizetype from = tx.offset;
+        if (from < headerSize) {
+            const xsizetype part = std::min(end, headerSize) - from;
+            iov[count].iov_base = const_cast<char*>(reinterpret_cast<const char*>(&header)) + from;
+            iov[count].iov_len = static_cast<size_t>(part);
+            ++count;
+            from += part;
+        }
+        if (from < end) {
+            iov[count].iov_base = const_cast<char*>(payload.constData()) + (from - headerSize);
+            iov[count].iov_len = static_cast<size_t>(end - from);
+            ++count;
+        }
+
+        const xint64 datagram = static_cast<xint64>(iov[0].iov_len) + (end - tx.offset);
+        const xint64 sent = client ? sendToClient(client, iov, count) : sendDatagram(iov, count);
+        if (sent == 0)
+            return 0;
+        if (sent != datagram) {
+            tx.active = false;
+            return -1;
+        }
+        tx.offset = end;
+        tx.seq = static_cast<xuint16>(tx.seq + 1);
+    }
+
+    tx.active = false;
+    return tx.total;
 }
 
 xint64 iRtpDevice::writeMessage(const iINCMessage& msg, xint64 offset)
 {
     if (offset != 0) return -1;
-    if (m_txPackets.empty()) {
-        buildPackets(msg, m_ssrc, m_txSeq, m_txTimestamp++, m_maxPayload, m_txPackets);
-        m_txPacketIndex = 0;
-        m_txMessageSize = static_cast<xint64>(sizeof(iINCMessageHeader)) + msg.payload().data().size();
-    }
-    while (m_txPacketIndex < m_txPackets.size()) {
-        const iByteArray& packet = m_txPackets[m_txPacketIndex];
-        const xint64 sent = sendDatagram(packet);
-        if (sent == 0)
-            return 0;
-        if (sent != packet.size()) {
-            m_txPackets.clear();
-            m_txPacketIndex = 0;
-            return -1;
-        }
-        ++m_txPacketIndex;
-    }
-    m_txPackets.clear();
-    m_txPacketIndex = 0;
-    return m_txMessageSize;
+    return sendFragments(m_tx, msg, m_ssrc, m_txSeq, m_txTimestamp, IX_NULLPTR);
 }
 
 void iRtpDevice::processTx()
@@ -532,21 +553,61 @@ void iRtpDevice::updatePeerFromRaw(const void* srcAddr)
     }
 }
 
-void iRtpDevice::emitMessageFromAccum()
+iRtpReassembler::iRtpReassembler()
+    : m_timestamp(0)
+    , m_expectSeq(0)
+    , m_have(false)
 {
-    if (m_rxAccum.size() < static_cast<xsizetype>(sizeof(iINCMessageHeader))) {
-        return;
+}
+
+void iRtpReassembler::reset()
+{
+    m_accum = iByteArray();
+    m_have = false;
+}
+
+bool iRtpReassembler::add(const iRtpHeader& header, const char* data, xsizetype size, iINCMessage* msg)
+{
+    if (!m_have || (header.timestamp != m_timestamp)) {
+        m_accum = iByteArray();
+        m_timestamp = header.timestamp;
+        m_expectSeq = header.sequenceNumber;
+        m_have = true;
     }
-    iINCMessage msg(INC_MSG_INVALID, 0, 0);
-    xint32 payloadLen = msg.parseHeader(iByteArrayView(m_rxAccum.constData(), sizeof(iINCMessageHeader)));
-    if (payloadLen < 0) {
-        return;
+    if ((header.sequenceNumber != m_expectSeq) || (m_accum.size() + size > kMaxReassemblyBytes)) {
+        reset();
+        return false;
     }
-    if (static_cast<xint64>(m_rxAccum.size()) < static_cast<xint64>(sizeof(iINCMessageHeader) + payloadLen)) {
-        return;
+    m_expectSeq = static_cast<xuint16>(header.sequenceNumber + 1);
+
+    // Once the INC header is in, the message gets a buffer of exactly its size; one claiming more than
+    // a message may carry grows as its fragments come
+    const xsizetype headerSize = static_cast<xsizetype>(sizeof(iINCMessageHeader));
+    const xsizetype held = m_accum.size();
+    if ((held < headerSize) && (held + size >= headerSize)) {
+        iINCMessageHeader incHeader;
+        if (held > 0)
+            std::memcpy(&incHeader, m_accum.constData(), static_cast<size_t>(held));
+        std::memcpy(reinterpret_cast<char*>(&incHeader) + held, data, static_cast<size_t>(headerSize - held));
+        if ((iINCMessageHeader::MAGIC == incHeader.magic)
+            && (incHeader.length <= static_cast<xuint32>(iINCMessageHeader::MAX_MESSAGE_SIZE)))
+            m_accum.reserve(headerSize + static_cast<xsizetype>(incHeader.length));
     }
-    msg.payload().setData(m_rxAccum.mid(static_cast<xsizetype>(sizeof(iINCMessageHeader)), payloadLen));
-    IEMIT messageReceived(msg);
+    m_accum.append(iByteArrayView(data, size));
+    if (!header.marker)
+        return false;
+
+    // Complete: the message's payload keeps the buffer
+    iByteArray accum;
+    accum.swap(m_accum);
+    m_have = false;
+    if (accum.size() < headerSize)
+        return false;
+    const xint32 payloadLength = msg->parseHeader(iByteArrayView(accum.constData(), headerSize));
+    if ((payloadLength < 0) || (accum.size() < headerSize + payloadLength))
+        return false;
+    msg->payload().setData(accum.mid(headerSize, payloadLength));
+    return true;
 }
 
 void iRtpDevice::processRx()
@@ -556,15 +617,21 @@ void iRtpDevice::processRx()
     source->ref();
 
     static const int MAX_BATCH = 256;
-    iByteArray buf;
     // Size for the largest possible UDP datagram so a large fragment is never
     // silently truncated by recvfrom (the sender's max payload is configurable).
-    buf.resize(65536);
+    // Allocated once and exactly: resize() alone would round the block up to the
+    // next power of two.
+    static const xsizetype BUFFER_SIZE = 65536;
+    if (m_rxBuffer.isEmpty()) {
+        m_rxBuffer.reserve(BUFFER_SIZE);
+        m_rxBuffer.resize(BUFFER_SIZE);
+    }
+    char* buf = m_rxBuffer.data();
 
     for (int i = 0; i < MAX_BATCH; ++i) {
         struct sockaddr_storage src;
         socklen_t addrLen = sizeof(src);
-        ssize_t n = ::recvfrom(m_sockfd, buf.data(), buf.size(), 0,
+        ssize_t n = ::recvfrom(m_sockfd, buf, static_cast<size_t>(BUFFER_SIZE), 0,
                                reinterpret_cast<struct sockaddr*>(&src), &addrLen);
         if (n <= 0) {
             const int error = errno;
@@ -577,63 +644,46 @@ void iRtpDevice::processRx()
             break;
         }
 
-        iRtpPacket pkt;
-        if (!iRtpPacket::decode(buf.constData(), static_cast<xsizetype>(n), &pkt)) {
+        iRtpHeader rh;
+        xsizetype offset = 0;
+        xsizetype length = 0;
+        if (!iRtpPacket::parse(buf, static_cast<xsizetype>(n), &rh, &offset, &length)) {
             continue;
         }
+        const char* payload = buf + offset;
 
         if (role() != ROLE_SERVER) {
             // Client mode: reassemble on this device.
-            const iRtpHeader& rh = pkt.header();
-            if (!m_rxHave || rh.timestamp != m_rxTimestamp) {
-                m_rxAccum = iByteArray();
-                m_rxTimestamp = rh.timestamp;
-                m_rxExpectSeq = rh.sequenceNumber;
-                m_rxHave = true;
-            }
-            if (rh.sequenceNumber != m_rxExpectSeq) {
-                m_rxAccum = iByteArray();
-                m_rxHave = false;
-                continue;
-            }
-            m_rxExpectSeq = static_cast<xuint16>(rh.sequenceNumber + 1);
-            if (m_rxAccum.size() + pkt.payload().size() > kMaxReassemblyBytes) {
-                m_rxAccum = iByteArray();
-                m_rxHave = false;
-                continue;
-            }
-            m_rxAccum.append(pkt.payload());
-            if (rh.marker) {
-                emitMessageFromAccum();
+            iINCMessage msg(INC_MSG_INVALID, 0, 0);
+            if (m_rx.add(rh, payload, length, &msg)) {
+                IEMIT messageReceived(msg);
                 if (!source->rtpDevice()) break;
-                m_rxAccum = iByteArray();
-                m_rxHave = false;
             }
             continue;
         }
 
         // Server mode: route packet to the per-peer client device.
         xuint64 key = iUDPDevice::packAddrKey(src);
-        iRtpClientDevice* client = IX_NULLPTR;
         ClientMap::iterator it = m_addrToChannel.find(key);
         if (it != m_addrToChannel.end()) {
-            client = it->second;
-        } else if (!acceptsNewPeer(pkt.payload().constData(), pkt.payload().size())) {
-            // A new peer's first fragment must carry the header of its handshake
+            it->second->receivedPacket(rh, payload, length);
+            if (!source->rtpDevice()) break;
             continue;
-        } else {
-            iRtpClientDevice* nc = new iRtpClientDevice(this, src);
-            m_addrToChannel[key] = nc;
-            IEMIT newConnection(nc);
-            if (!source->rtpDevice()) break;
-            it = m_addrToChannel.find(key);
-            if (it == m_addrToChannel.end() || it->second != nc) continue;
-            client = nc;
         }
-        if (client) {
-            client->receivedPacket(pkt);
-            if (!source->rtpDevice()) break;
-        }
+        // A new peer's first fragment must carry the header of its handshake
+        if (!acceptsNewPeer(payload, length))
+            continue;
+
+        // Kept apart before the peer is announced, whose receiver may run an event loop that receives again
+        const iByteArray first(payload, length);
+        iRtpClientDevice* nc = new iRtpClientDevice(this, src);
+        m_addrToChannel[key] = nc;
+        IEMIT newConnection(nc);
+        if (!source->rtpDevice()) break;
+        it = m_addrToChannel.find(key);
+        if (it == m_addrToChannel.end() || it->second != nc) continue;
+        nc->receivedPacket(rh, first.constData(), first.size());
+        if (!source->rtpDevice()) break;
     }
     source->deref();
 }
@@ -655,13 +705,10 @@ void iRtpDevice::close()
     m_addrToChannel.clear();
 
     m_isConnected = false;
-    m_txPackets.clear();
-    m_txPacketIndex = 0;
-    m_txMessageSize = 0;
+    m_tx = Fragments();
     m_peerAddr.clear();
     m_peerPort = 0;
-    m_rxAccum = iByteArray();
-    m_rxHave = false;
+    m_rx.reset();
 
     if (!isOpen()) {
         return;
@@ -719,8 +766,7 @@ bool iRtpDevice::startEventMonitoring(iEventDispatcher* dispatcher)
         ilog_error("[", peerAddress(), "] No EventSource to start monitoring");
         return false;
     }
-    m_eventSource->attach(dispatcher ? dispatcher : iEventDispatcher::instance());
-    return true;
+    return m_eventSource->attach(dispatcher ? dispatcher : iEventDispatcher::instance()) >= 0;
 }
 
 void iRtpDevice::configEventAbility(bool read, bool write)

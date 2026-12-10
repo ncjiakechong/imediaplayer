@@ -27,8 +27,8 @@
 
 namespace iShell {
 
-/// How long a connection that said BYEBYE waits for its client to hang up
-static const int BYEBYE_LINGER_MS = 1000;
+/// How long a connection that said BYEBYE waits for its peer's answer
+static const int BYEBYE_ANSWER_TIMEOUT_MS = 1000;
 
 iINCChannel::iINCChannel(iObject* parent)
     : iObject(parent)
@@ -45,16 +45,13 @@ iINCChannel::~iINCChannel()
 }
 
 iINCConnection::iINCConnection(iINCDevice* device, xuint32 connId)
-    : m_protocol(IX_NULLPTR)
+    : m_protocol(new iINCProtocol(device, false, this))
+    , m_supervisor(IX_NULLPTR)
+    , m_bridge(IX_NULLPTR)
     , m_connId(connId)
     , m_peerProtocol(0)
     , m_handshake(IX_NULLPTR)
-    , m_lingerTimer(0)
-    , m_closing(false)
 {
-    // Create protocol handler for this device
-    m_protocol = new iINCProtocol(device, false, this);
-
     // Forward signals to server for handling (connection does not process, only forwards)
     iObject::connect(device, &iINCDevice::errorOccurred, this, &iINCConnection::onErrorOccurred);
     iObject::connect(m_protocol, &iINCProtocol::errorOccurred, this, &iINCConnection::onErrorOccurred);
@@ -72,46 +69,36 @@ iINCConnection::~iINCConnection()
 
 iString iINCConnection::peerAddress(bool withScheme) const
 {
-    if (!m_protocol || !m_protocol->device()) {
-        return iString();
-    }
-
     return m_protocol->device()->peerAddress(withScheme);
 }
 
 bool iINCConnection::isConnected() const
 {
-    return m_protocol && m_protocol->device() && m_protocol->device()->isOpen();
+    return m_protocol->device()->isOpen();
 }
 
 xuint32 iINCConnection::nextSequence()
 {
-    IX_ASSERT(m_protocol);
     return m_protocol->nextSequence();
 }
 
 bool iINCConnection::isLocal() const
 {
-    return m_protocol && m_protocol->device() && m_protocol->device()->isLocal();
+    return m_protocol->device()->isLocal();
 }
 
 iSharedDataPointer<iMemPool> iINCConnection::mempool() const
 {
-    if (!m_protocol) return iSharedDataPointer<iMemPool>();
-
     return m_protocol->mempool();
 }
 
 void iINCConnection::enableMempool(iSharedDataPointer<iMemPool> pool)
 {
-    if (!m_protocol) return;
-
     m_protocol->enableMempool(pool);
 }
 
 void iINCConnection::sendEvent(const iStringView& eventName, xuint16 version, const iByteArray& data)
 {
-    IX_ASSERT(m_protocol);
     iINCMessage msg(INC_MSG_EVENT, m_connId, m_protocol->nextSequence());
     msg.setFlags(INC_MSG_FLAG_NOACK);
     msg.payload().putUint16(version);
@@ -122,8 +109,6 @@ void iINCConnection::sendEvent(const iStringView& eventName, xuint16 version, co
 
 iSharedDataPointer<iINCOperation> iINCConnection::pingpong()
 {
-    IX_ASSERT(m_protocol);
-
     // Create PING message and send it - protocol creates and tracks operation
     iINCMessage msg(INC_MSG_PING, m_connId, m_protocol->nextSequence());
     iSharedDataPointer<iINCOperation> op = m_protocol->sendMessage(msg);
@@ -134,20 +119,16 @@ iSharedDataPointer<iINCOperation> iINCConnection::pingpong()
 
 void iINCConnection::releaseOperation(iINCOperation* op)
 {
-    if (m_protocol) {
-        m_protocol->releaseOperation(op);
-    }
+    m_protocol->releaseOperation(op);
 }
 
 iSharedDataPointer<iINCOperation> iINCConnection::sendMessage(const iINCMessage& msg)
 {
-    IX_ASSERT(m_protocol);
     return m_protocol->sendMessage(msg);
 }
 
 iSharedDataPointer<iINCOperation> iINCConnection::sendBinaryData(xuint32 channel, xint64 pos, const iByteArray& data)
 {
-    IX_ASSERT(m_protocol);
     return m_protocol->sendBinaryData(channel, true, pos, data);
 }
 
@@ -185,58 +166,42 @@ void iINCConnection::removeSubscription(const iString& pattern)
 
 void iINCConnection::close()
 {
-    // Killed here too, so a connection adopted from a finished IO thread still returns its timer id
-    if (m_lingerTimer) {
-        killTimer(m_lingerTimer);
-        m_lingerTimer = 0;
-    }
-
-    if (m_protocol && m_protocol->device() && m_protocol->device()->isOpen()) {
+    if (m_protocol->device()->isOpen()) {
         m_protocol->cancelAllOperations(INC_ERROR_DISCONNECTED);
         m_protocol->device()->close();
         IEMIT disconnected(this);
     }
 }
 
-void iINCConnection::sendByebye(xint32 errorCode)
+void iINCConnection::byebye(xint32 errorCode, bool graceful)
 {
-    if (m_protocol)
-        m_protocol->sendByebye(m_connId, errorCode);
-}
-
-void iINCConnection::byebye(xint32 errorCode)
-{
-    if (m_closing || !isConnected())
-        return;
-
-    m_closing = true;
-    sendByebye(errorCode);
-    // A failed write closes the connection on the spot
     if (!isConnected())
         return;
 
-    if (m_protocol->device()->isDatagram()) {
+    // A BYEBYE is a request that the peer answers, a BYEBYE_ACK of sequence 0 a notice nothing answers
+    iINCMessage farewell(graceful ? INC_MSG_BYEBYE : INC_MSG_BYEBYE_ACK, m_connId, graceful ? m_protocol->nextSequence() : 0);
+    farewell.payload().putInt32(errorCode);
+    iSharedDataPointer<iINCOperation> op = m_protocol->sendMessage(farewell);
+    // A notice, a BYEBYE said before or one that could not go out leaves no answer to wait for; a
+    // write that failed closed the connection on the spot
+    if (!op || (iINCOperation::STATE_RUNNING != op->getState()) || !isConnected()) {
         close();
         return;
     }
 
-    // Closing with unread input would reset the connection, which can destroy the BYEBYE before the
-    // client reads it; a FIN behind it lets the client read everything and hang up first
+    // Nothing goes out behind it and nothing comes in but the answer, which ends the connection like
+    // the timeout does
     m_protocol->closeWrite();
-    m_lingerTimer = startTimer(BYEBYE_LINGER_MS, 0, CoarseTimer);
-    if (!m_lingerTimer)
-        close();
+    op->setTimeout(BYEBYE_ANSWER_TIMEOUT_MS);
+    op->setFinishedCallback(&iINCConnection::onByebyeFinished, this);
 }
 
-bool iINCConnection::event(iEvent* e)
+void iINCConnection::onByebyeFinished(iINCOperation* operation, void* userData)
 {
-    if ((iEvent::Timer == e->type()) && m_lingerTimer && (static_cast<iTimerEvent*>(e)->timerId() == m_lingerTimer)) {
-        // The client kept the connection open past the grace period
-        close();
-        return true;
-    }
-
-    return iObject::event(e);
+    // Closing the connection fails the operation and deleting it cancels it, which leaves nothing to do
+    const iINCOperation::State state = operation->getState();
+    if ((iINCOperation::STATE_DONE == state) || (iINCOperation::STATE_TIMEOUT == state))
+        static_cast<iINCConnection*>(userData)->close();
 }
 
 void iINCConnection::setHandshakeHandler(iINCHandshake* handshake)
@@ -357,10 +322,6 @@ void iINCConnection::clearChannels()
 
 void iINCConnection::onBinaryDataReceived(xuint32 channelId, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data)
 {
-    // A connection that said BYEBYE takes no more work
-    if (m_closing)
-        return;
-
     ChannelMap::const_iterator it = m_channels.find(channelId);
     if (it == m_channels.end()) {
         m_protocol->metrics().onBinaryFrameUnknownChannel();

@@ -36,7 +36,8 @@ class iINCEngine;
 ///
 /// @par Reconnecting
 /// A connection that fails, or that the server ends with a BYEBYE, is retried as configured in
-/// iINCContextConfig; the reason the server gives is logged as a warning. A refusal no retry can
+/// iINCContextConfig, with all the retries again after every connectTo(); the reason the server
+/// gives is logged as a warning. A refusal no retry can
 /// change (INC_ERROR_PROTOCOL_MISMATCH, INC_ERROR_HANDSHAKE_FAILED, INC_ERROR_AUTH_FAILED,
 /// INC_ERROR_ACCESS_DENIED, INC_ERROR_SERVER_NOT_FOUND or INC_ERROR_HOP_LIMIT_EXCEEDED, from the
 /// server or from the context checking the server's handshake) leaves the context in
@@ -71,8 +72,10 @@ public:
 
     /// Set context configuration
     /// @param config Configuration object
-    /// @note Must be called before connect() to take effect
-    void setConfig(const iINCContextConfig& config) { m_config = config; }
+    /// @note Ignored while a connection is being set up or up, since its IO thread reads the
+    ///       configuration; between attempts it applies from the next one. A context that gave up,
+    ///       in STATE_FAILED or STATE_TERMINATED, stays so; connectTo() starts over under it.
+    void setConfig(const iINCContextConfig& config);
 
     /// Connect to server at specified URL
     /// Always tries direct connection to serverUrl first.
@@ -84,7 +87,7 @@ public:
     /// @return 0 on success (connection attempt started), negative on error
     int connectTo(const iStringView& serverUrl, const iStringView& routerUrl = iStringView());
 
-    /// Tells the server BYEBYE, then closes the connection at once
+    /// Tells the server the connection ends, in a BYEBYE_ACK that is not answered, then closes it at once
     void close();
 
     /// Get current connection state
@@ -141,19 +144,22 @@ private:
 
     void handleHandshakeAck(iINCConnection* conn, const iINCMessage& msg);
     void handleStreamOpenAck(iINCConnection* conn, const iINCMessage& msg);
+    void releaseUnclaimedChannel(iINCConnection* conn, xuint32 channelId);
     void handleEvent(iINCConnection* conn, const iINCMessage& msg);
-    void handleByebye(iINCConnection* conn, xint32 errorCode);
+    void handleByebye(iINCConnection* conn, xint32 errorCode, xuint32 answer);
     /// Takes the context up once the handshake of conn succeeded, on the context's thread
     void handshakeCompleted(iINCConnection* conn);
+    /// Ends the retries after a refusal no retry can change; a refused direct attempt still leaves
+    /// the router given to connectTo(), and only it, to be tried
     void noteFinalRefusal(xint32 errorCode);
     void scheduleReconnect();
 
     /// Delay before the next reconnect attempt: exponential backoff with full jitter
     xint64 nextReconnectDelay();
 
-    /// Ends the session in @a state at once; with @a sayByebye the server is told BYEBYE with
-    /// @a errorCode first, which it would not learn from a datagram transport until its timeout
-    void doClose(State state, bool sayByebye = false, xint32 errorCode = INC_OK);
+    /// Ends the session in @a state at once; with @a sayByebye the server is told why first, in a
+    /// BYEBYE_ACK of @a errorCode, which it would not learn from a datagram transport until its timeout.
+    void doClose(State state, bool sayByebye = false, xint32 errorCode = INC_OK, xuint32 answer = 0);
 
     /// Establish transport connection and start handshake to the given URL
     int doConnect(const iStringView& url);
@@ -199,26 +205,38 @@ private:
     /// Channel lookup and stream delivery run on the context thread, never the IO thread.
     void onBinaryDataReceived(xuint32 channelId, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data);
 
-    iINCContextConfig m_config;     ///< Context configuration
-    iINCEngine*     m_engine;       ///< Owned engine
+    /// Which way connectTo() reaches the server: directly first, then by turns through the router
+    /// given, until one way answers, which reconnecting keeps from then on
+    enum ConnectPath {
+        PATH_NONE,          ///< connectTo() was not called yet
+        PATH_TRY_DIRECT,
+        PATH_TRY_ROUTER,
+        PATH_DIRECT,        ///< The server answered directly; reconnecting goes direct only
+        PATH_ROUTER         ///< The router answered, or the server refused this client directly; reconnecting goes through the router only
+    };
+
+    /// Whether the current or the next attempt goes through the router
+    bool viaRouter() const { return (PATH_TRY_ROUTER == m_connectPath) || (PATH_ROUTER == m_connectPath); }
+    /// Whether the direct attempt is under way or failed, with the router still to be tried
+    bool routerFallbackDue() const { return (PATH_TRY_DIRECT == m_connectPath) && !m_routerUrl.isEmpty(); }
+
+    iINCContextConfig m_config;     ///< Read by the IO thread while a connection lives, its handshake through a pointer
+    iINCEngine* const m_engine;     ///< Owned engine
     iINCConnection* m_connection;   ///< connection handler
     iThread*        m_ioThread;     ///< IO thread for network operations
-    State           m_state;
-    State           m_customState;  ///< custom requested state
+    State           m_state;        ///< Where the connection is; state() reports FAILED and TERMINATED as CONNECTING while a retry is due
+    State           m_reportedState;   ///< The state() that stateChanged() reported last
     iString         m_serverUrl;       ///< Target server URL from connectTo
     iString         m_routerUrl;       ///< Router URL from connectTo
-    int             m_connectMode;     ///< Connection mode state machine (0x01=try direct, 0x02=try router, 0x04=fixed direct, 0x08=fixed router)
+    ConnectPath     m_connectPath;
 
     // Auto-reconnect timer ID (using iObject::startTimer/killTimer)
     int             m_reconnectTimerId;
-    int             m_reconnectAttempts;
+    int             m_reconnectAttempts;  ///< Retries since connectTo() or the last connection; they set the backoff and end at maxReconnectAttempts(), at once after close() or a refusal no retry can change
     int             m_connectTimerId;   ///< Bounds the current connection attempt
     xuint32         m_jitterState;      ///< Per-context PRNG, so contexts dropped together do not retry together
-    bool            m_refused;          ///< The server refused this client for good; only connectTo() tries again
-    bool            m_directRefused;    ///< The direct path refused this client for good; only the router is tried
 
-    // Pending operations tracking (manually manage refcount)
-    std::list<iINCOperation*> m_pendingOps; ///< Track operations with our callbacks
+    iSharedDataPointer<iINCOperation> m_handshakeOp;  ///< The handshake request in flight, whose callback comes back to this context
 
     friend class iINCStream;
     IX_DISABLE_COPY(iINCContext)

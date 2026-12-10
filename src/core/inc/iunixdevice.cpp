@@ -600,8 +600,7 @@ bool iUnixDevice::startEventMonitoring(iEventDispatcher* dispatcher)
         return false;
     }
 
-    m_eventSource->attach(dispatcher ? dispatcher : iEventDispatcher::instance());
-    return true;
+    return m_eventSource->attach(dispatcher ? dispatcher : iEventDispatcher::instance()) >= 0;
 }
 
 void iUnixDevice::configEventAbility(bool read, bool write)

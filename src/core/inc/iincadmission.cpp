@@ -3,7 +3,7 @@
 /// All rights reserved.
 /////////////////////////////////////////////////////////////////
 /// @file    iincadmission.cpp
-/// @brief   Connection admission and liveness supervision of an INC server
+/// @brief   Connection admission and liveness rules of an INC server
 /// @version 1.0
 /// @author  ncjiakechong@gmail.com
 /////////////////////////////////////////////////////////////////
@@ -13,11 +13,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
-#include <core/inc/iincconnection.h>
-#include <core/inc/iincerror.h>
 #include <core/inc/iincserverconfig.h>
-#include <core/kernel/ideadlinetimer.h>
-#include <core/kernel/ievent.h>
 #include <core/io/ilog.h>
 
 #include "inc/iincadmission.h"
@@ -31,13 +27,27 @@ static const xint64 NSECS_PER_SEC = 1000LL * NSECS_PER_MSEC;
 
 /// Far above any keepalive, latency probing or handshake retransmission, far below a flood
 static const int MAX_PROBES_PER_SECOND = 100;
-static const xint64 MIN_RESOURCE_BACKOFF = 100 * NSECS_PER_MSEC;
-static const xint64 MAX_RESOURCE_BACKOFF = NSECS_PER_SEC;
-static const xint64 MIN_KEEPALIVE_INTERVAL = 100 * NSECS_PER_MSEC;
+/// Sources without connections are erased once about this many, or half the table, piled up
+static const int SWEEP_MIN_IDLE = 64;
 
-static xint64 monotonicNow()
+/// A connection count holds the pending connections in its low half, the established ones in its high half
+static const xuint64 PENDING_ONE = 1ULL;
+static const xuint64 ESTABLISHED_ONE = 1ULL << 32;
+
+static int pendingOf(xuint64 counts) { return static_cast<int>(counts & 0xffffffffULL); }
+static int establishedOf(xuint64 counts) { return static_cast<int>(counts >> 32); }
+
+static xuint64 fetchSub(iAtomicCounter<xuint64>& counter, xuint64 amount)
 {
-    return iDeadlineTimer::current(CoarseTimer).deadlineNSecs();
+    xuint64 current = counter.value();
+    while (!counter.testAndSet(current, current - amount, current)) {}
+    return current;
+}
+
+static void raisePeak(iAtomicCounter<int>& peak, int value)
+{
+    int current = peak.value();
+    while ((value > current) && !peak.testAndSet(current, value, current)) {}
 }
 
 iINCAdmission::Limits::Limits()
@@ -60,39 +70,142 @@ iINCAdmission::Entry::Entry()
     , probeWindow(0)
     , received(0)
     , probes(0)
-    , transport(STREAM)
     , established(false)
     , hasDeadline(false)
     , probed(false)
 {
 }
 
-iINCAdmission::Load::Load()
+iINCAdmission::Ledger::Ledger(const Limits& limits, int sourceTables)
+    : m_limits(limits)
+    , m_gateHandler(IX_NULLPTR)
+    , m_gateContext(IX_NULLPTR)
+    , m_sources((sourceTables > 0) ? new Sources[sourceTables] : IX_NULLPTR)
+    , m_sourceTables(std::max(sourceTables, 0))
 {
-    for (int i = 0; i < TRANSPORT_COUNT; ++i) {
-        pending[i] = 0;
-        established[i] = 0;
-    }
 }
 
-bool iINCAdmission::Load::isIdle() const
+iINCAdmission::Ledger::~Ledger()
 {
-    for (int i = 0; i < TRANSPORT_COUNT; ++i) {
-        if ((pending[i] > 0) || (established[i] > 0))
+    delete[] m_sources;
+}
+
+void iINCAdmission::Ledger::setGateHandler(GateHandler handler, void* context)
+{
+    m_gateHandler = handler;
+    m_gateContext = context;
+}
+
+iINCAdmission::Sources* iINCAdmission::Ledger::sources(int index) const
+{
+    return ((index >= 0) && (index < m_sourceTables)) ? &m_sources[index] : IX_NULLPTR;
+}
+
+bool iINCAdmission::Ledger::isPendingFull(Transport transport) const
+{
+    return (m_limits.maxPending > 0) && (pendingOf(m_counts[transport].value()) >= m_limits.maxPending);
+}
+
+bool iINCAdmission::Ledger::isEstablishedFull(Transport transport) const
+{
+    return (m_limits.maxEstablished > 0) && (establishedOf(m_counts[transport].value()) >= m_limits.maxEstablished);
+}
+
+int iINCAdmission::Ledger::pendingCount(Transport transport) const
+{
+    return pendingOf(m_counts[transport].value());
+}
+
+int iINCAdmission::Ledger::establishedCount(Transport transport) const
+{
+    return establishedOf(m_counts[transport].value());
+}
+
+bool iINCAdmission::Ledger::chargePending(Transport transport)
+{
+    xuint64 counts = m_counts[transport].value();
+    do {
+        if ((m_limits.maxPending > 0) && (pendingOf(counts) >= m_limits.maxPending))
             return false;
-    }
+    } while (!m_counts[transport].testAndSet(counts, counts + PENDING_ONE, counts));
+
+    raisePeak(m_pendingPeak[transport], pendingOf(counts) + 1);
+    notify(transport, counts, counts + PENDING_ONE);
     return true;
 }
 
-iINCAdmission::iINCAdmission(const Limits& limits)
-    : m_limits(limits)
+bool iINCAdmission::Ledger::promote(Transport transport)
 {
-    for (int i = 0; i < TRANSPORT_COUNT; ++i) {
-        m_pending[i] = 0;
-        m_established[i] = 0;
-        m_pendingPeak[i] = 0;
-        m_establishedPeak[i] = 0;
+    // One step moves the connection from pending to established, so it is never counted twice or missed
+    xuint64 counts = m_counts[transport].value();
+    do {
+        IX_ASSERT(pendingOf(counts) > 0);
+        if ((m_limits.maxEstablished > 0) && (establishedOf(counts) >= m_limits.maxEstablished))
+            return false;
+    } while (!m_counts[transport].testAndSet(counts, counts - PENDING_ONE + ESTABLISHED_ONE, counts));
+
+    raisePeak(m_establishedPeak[transport], establishedOf(counts) + 1);
+    notify(transport, counts, counts - PENDING_ONE + ESTABLISHED_ONE);
+    return true;
+}
+
+void iINCAdmission::Ledger::release(Transport transport, bool pending)
+{
+    const xuint64 amount = pending ? PENDING_ONE : ESTABLISHED_ONE;
+    const xuint64 before = fetchSub(m_counts[transport], amount);
+    notify(transport, before, before - amount);
+}
+
+void iINCAdmission::Ledger::notify(Transport transport, xuint64 before, xuint64 after)
+{
+    if (!m_gateHandler || (m_limits.maxPending <= 0))
+        return;
+
+    const bool wasFull = pendingOf(before) >= m_limits.maxPending;
+    const bool isFull = pendingOf(after) >= m_limits.maxPending;
+    if (wasFull != isFull)
+        m_gateHandler(m_gateContext, transport, isFull);
+}
+
+iINCAdmission::Sources::Sources()
+{
+}
+
+const iINCAdmission::Sources::Load* iINCAdmission::Sources::find(const iINCPeerKey& key) const
+{
+    LoadMap::const_iterator it = m_loads.find(key);
+    return (it != m_loads.end()) ? &it->second : IX_NULLPTR;
+}
+
+iINCAdmission::Sources::Load* iINCAdmission::Sources::acquire(const iINCPeerKey& key)
+{
+    const int idle = m_idle.value();
+    if (idle >= std::max(SWEEP_MIN_IDLE, static_cast<int>(m_loads.size() / 2))) {
+        sweep();
+        m_idle -= idle;
     }
+
+    // A source keeps its address while others are added, so the connections hold on to it
+    return &m_loads.insert(std::make_pair(key, Load(this))).first->second;
+}
+
+void iINCAdmission::Sources::sweep()
+{
+    // Only this thread adds connections to a source, so one found without any stays without
+    for (LoadMap::iterator it = m_loads.begin(); it != m_loads.end();) {
+        if (it->second.isIdle())
+            m_loads.erase(it++);
+        else
+            ++it;
+    }
+}
+
+iINCAdmission::iINCAdmission(const Limits& limits, Ledger& ledger, Sources* sources)
+    : m_limits(limits)
+    , m_ledger(&ledger)
+    , m_sources(sources)
+    , m_localEstablished(0)
+{
 }
 
 iINCAdmission::Limits iINCAdmission::limitsOf(const iINCServerConfig& config)
@@ -189,6 +302,9 @@ bool iINCAdmission::parseTrustedRange(const iString& text, TrustedRange& range)
 
 bool iINCAdmission::isCharged(const Source& source) const
 {
+    // Without a per-source limit nobody reads the counts of a source, so none is kept
+    if ((m_limits.maxPendingPerSource <= 0) && (m_limits.maxEstablishedPerSource <= 0))
+        return false;
     if (source.trusted || source.key.isNull())
         return false;
 
@@ -199,120 +315,150 @@ bool iINCAdmission::isCharged(const Source& source) const
     return true;
 }
 
+iINCAdmission::Verdict iINCAdmission::charge(const Source& source, xint64 now, Ticket& ticket)
+{
+    IX_ASSERT(m_sources);
+    const Transport transport = source.transport;
+    if (m_ledger->isPendingFull(transport))
+        return REJECTED_PENDING_FULL;
+
+    // Only this thread adds pending connections to its sources, so the count checked here cannot grow before it is raised
+    const bool charged = isCharged(source);
+    if (charged && (m_limits.maxPendingPerSource > 0)) {
+        const Sources::Load* load = m_sources->find(source.key);
+        if (load && (pendingOf(load->counts[transport].value()) >= m_limits.maxPendingPerSource))
+            return REJECTED_PENDING_PER_SOURCE;
+    }
+
+    if (!m_ledger->chargePending(transport))
+        return REJECTED_PENDING_FULL;
+
+    ticket.transport = transport;
+    ticket.load = charged ? m_sources->acquire(source.key) : IX_NULLPTR;
+    ticket.acceptedAt = now;
+    if (ticket.load)
+        ticket.load->counts[transport] += PENDING_ONE;
+    return ADMITTED;
+}
+
+void iINCAdmission::refund(Ledger& ledger, const Ticket& ticket)
+{
+    release(ledger, ticket, true);
+}
+
+void iINCAdmission::track(xuint32 id, const Ticket& ticket)
+{
+    const std::pair<EntryMap::iterator, bool> inserted = m_entries.insert(std::make_pair(id, Entry()));
+    IX_ASSERT(inserted.second);
+    Entry& entry = inserted.first->second;
+    entry.ticket = ticket;
+    entry.lastActivity = ticket.acceptedAt;
+    entry.probeWindow = ticket.acceptedAt;
+    if (m_limits.handshakeTimeout <= 0)
+        return;
+
+    // Connections reach the thread serving them in about the order they were accepted, so the search ends early
+    const Deadline deadline = { ticket.acceptedAt + m_limits.handshakeTimeout, id };
+    DeadlineQueue::iterator at = m_deadlines.end();
+    while (at != m_deadlines.begin()) {
+        DeadlineQueue::iterator previous = at;
+        if ((--previous)->at <= deadline.at)
+            break;
+        at = previous;
+    }
+    entry.deadline = m_deadlines.insert(at, deadline);
+    entry.hasDeadline = true;
+}
+
 iINCAdmission::Verdict iINCAdmission::accept(xuint32 id, const Source& source, xint64 now)
 {
     if (m_entries.find(id) != m_entries.end())
         return ADMITTED;
 
-    const Transport transport = source.transport;
-    if (isPendingFull(transport))
-        return REJECTED_PENDING_FULL;
-
-    const bool charged = isCharged(source);
-    if (charged && (m_limits.maxPendingPerSource > 0)) {
-        LoadMap::const_iterator load = m_loads.find(source.key);
-        if ((load != m_loads.end()) && (load->second.pending[transport] >= m_limits.maxPendingPerSource))
-            return REJECTED_PENDING_PER_SOURCE;
-    }
-
-    Entry& entry = m_entries[id];
-    entry.transport = transport;
-    if (charged) {
-        entry.source = source.key;
-        ++m_loads[source.key].pending[transport];
-    }
-    if (m_limits.handshakeTimeout > 0) {
-        Deadline deadline = { now + m_limits.handshakeTimeout, id };
-        entry.deadline = m_deadlines.insert(m_deadlines.end(), deadline);
-        entry.hasDeadline = true;
-    }
-    entry.lastActivity = now;
-    entry.probeWindow = now;
-
-    if (++m_pending[transport] > m_pendingPeak[transport])
-        m_pendingPeak[transport] = m_pending[transport];
-    return ADMITTED;
+    Ticket ticket;
+    const Verdict verdict = charge(source, now, ticket);
+    if (ADMITTED == verdict)
+        track(id, ticket);
+    return verdict;
 }
 
-iINCAdmission::Verdict iINCAdmission::establish(xuint32 id, const Source& source, xint64 now)
+iINCAdmission::Verdict iINCAdmission::establish(xuint32 id, xint64 now)
 {
     EntryMap::iterator it = m_entries.find(id);
-    if ((it != m_entries.end()) && it->second.established)
-        return ADMITTED;
-
-    const Transport transport = source.transport;
-    if ((m_limits.maxEstablished > 0) && (m_established[transport] >= m_limits.maxEstablished))
-        return REJECTED_ESTABLISHED_FULL;
-
-    const bool charged = isCharged(source);
-    if (charged && (m_limits.maxEstablishedPerSource > 0)) {
-        LoadMap::const_iterator load = m_loads.find(source.key);
-        if ((load != m_loads.end()) && (load->second.established[transport] >= m_limits.maxEstablishedPerSource))
-            return REJECTED_ESTABLISHED_PER_SOURCE;
-    }
-
-    if (it == m_entries.end()) {
-        it = m_entries.insert(std::make_pair(id, Entry())).first;
-        it->second.probeWindow = now;
-    } else {
-        Entry& pending = it->second;
-        if (pending.hasDeadline) {
-            m_deadlines.erase(pending.deadline);
-            pending.hasDeadline = false;
-        }
-        release(pending.source, pending.transport, true);
-        --m_pending[pending.transport];
-    }
+    if (it == m_entries.end())
+        return REJECTED_NOT_PENDING;
 
     Entry& entry = it->second;
-    entry.transport = transport;
-    entry.source = charged ? source.key : iINCPeerKey();
-    if (charged) ++m_loads[source.key].established[transport];
+    if (entry.established)
+        return ADMITTED;
+
+    const Transport transport = entry.ticket.transport;
+    if (m_ledger->isEstablishedFull(transport))
+        return REJECTED_ESTABLISHED_FULL;
+
+    // The source counts the connection as established before the ledger does, and as pending until the
+    // ledger agreed: a racing thread may find it counted twice and refuse, but never finds it missing
+    Sources::Load* load = entry.ticket.load;
+    if (load) {
+        iAtomicCounter<xuint64>& counts = load->counts[transport];
+        xuint64 current = counts.value();
+        do {
+            if ((m_limits.maxEstablishedPerSource > 0) && (establishedOf(current) >= m_limits.maxEstablishedPerSource))
+                return REJECTED_ESTABLISHED_PER_SOURCE;
+        } while (!counts.testAndSet(current, current + ESTABLISHED_ONE, current));
+    }
+
+    if (!m_ledger->promote(transport)) {
+        if (load) load->counts[transport] -= ESTABLISHED_ONE;
+        return REJECTED_ESTABLISHED_FULL;
+    }
+    if (load)
+        load->counts[transport] -= PENDING_ONE;
+
+    // Keepalive takes over from the handshake deadline
+    if (entry.hasDeadline)
+        m_deadlines.erase(entry.deadline);
+    entry.hasDeadline = (m_limits.livenessTimeout > 0);
     entry.established = true;
     entry.received = 0;
     entry.lastActivity = now;
     entry.probed = false;
-
-    if (++m_established[transport] > m_establishedPeak[transport])
-        m_establishedPeak[transport] = m_established[transport];
+    ++m_localEstablished;
     return ADMITTED;
 }
 
-void iINCAdmission::remove(xuint32 id)
+void iINCAdmission::remove(xuint32 id, bool* established)
 {
     EntryMap::iterator it = m_entries.find(id);
+    if (established)
+        *established = (it != m_entries.end()) && it->second.established;
     if (it == m_entries.end())
         return;
 
-    Entry& entry = it->second;
-    if (entry.established) {
-        --m_established[entry.transport];
-    } else {
-        --m_pending[entry.transport];
-        if (entry.hasDeadline) m_deadlines.erase(entry.deadline);
-    }
-    release(entry.source, entry.transport, !entry.established);
+    const Ticket ticket = it->second.ticket;
+    const bool pending = !it->second.established;
+    if (!pending)
+        --m_localEstablished;
+    else if (it->second.hasDeadline)
+        m_deadlines.erase(it->second.deadline);
     m_entries.erase(it);
+
+    // Last, since the ledger may tell other threads about the room this makes
+    release(*m_ledger, ticket, pending);
 }
 
-void iINCAdmission::release(const iINCPeerKey& source, Transport transport, bool pending)
+void iINCAdmission::release(Ledger& ledger, const Ticket& ticket, bool pending)
 {
-    if (source.isNull())
+    ledger.release(ticket.transport, pending);
+    Sources::Load* load = ticket.load;
+    if (!load)
         return;
 
-    LoadMap::iterator load = m_loads.find(source);
-    if (load == m_loads.end())
-        return;
-
-    if (pending) --load->second.pending[transport];
-    else --load->second.established[transport];
-    if (load->second.isIdle())
-        m_loads.erase(load);
-}
-
-bool iINCAdmission::isPendingFull(Transport transport) const
-{
-    return (m_limits.maxPending > 0) && (m_pending[transport] >= m_limits.maxPending);
+    // Once a source has no connection left its owner may erase it at any moment, so nothing touches it afterwards
+    Sources* owner = load->owner;
+    const xuint64 amount = pending ? PENDING_ONE : ESTABLISHED_ONE;
+    if (fetchSub(load->counts[ticket.transport], amount) == amount)
+        ++owner->m_idle;
 }
 
 bool iINCAdmission::isEstablished(xuint32 id) const
@@ -326,13 +472,14 @@ xint64 iINCAdmission::nextDeadline() const
     return m_deadlines.empty() ? -1 : m_deadlines.front().at;
 }
 
-void iINCAdmission::takeExpired(xint64 now, std::vector<xuint32>& expired)
+bool iINCAdmission::takeExpired(xint64 now, xuint32* id)
 {
-    while (!m_deadlines.empty() && (m_deadlines.front().at <= now)) {
-        const xuint32 id = m_deadlines.front().id;
-        expired.push_back(id);
-        remove(id);
-    }
+    if (m_deadlines.empty() || (m_deadlines.front().at > now))
+        return false;
+
+    *id = m_deadlines.front().id;
+    remove(*id);
+    return true;
 }
 
 iINCAdmission::Liveness iINCAdmission::checkLiveness(xuint32 id, xuint64 received, xint64 writeBlockedSince, xint64 now)
@@ -341,7 +488,7 @@ iINCAdmission::Liveness iINCAdmission::checkLiveness(xuint32 id, xuint64 receive
         return LIVE;
 
     EntryMap::iterator it = m_entries.find(id);
-    if ((it == m_entries.end()) || !it->second.established)
+    if ((it == m_entries.end()) || !it->second.established || !it->second.hasDeadline)
         return LIVE;
 
     Entry& entry = it->second;
@@ -365,6 +512,19 @@ iINCAdmission::Liveness iINCAdmission::checkLiveness(xuint32 id, xuint64 receive
     return (entry.probed && (idle >= m_limits.livenessTimeout)) ? DEAD : LIVE;
 }
 
+void iINCAdmission::stopTiming(xuint32 id)
+{
+    EntryMap::iterator it = m_entries.find(id);
+    if (it == m_entries.end())
+        return;
+
+    // Only a pending connection's deadline is queued
+    Entry& entry = it->second;
+    if (entry.hasDeadline && !entry.established)
+        m_deadlines.erase(entry.deadline);
+    entry.hasDeadline = false;
+}
+
 bool iINCAdmission::allowProbe(xuint32 id, xint64 now)
 {
     if (m_limits.maxProbesPerSecond <= 0)
@@ -382,334 +542,5 @@ bool iINCAdmission::allowProbe(xuint32 id, xint64 now)
 
     return ++entry.probes <= m_limits.maxProbesPerSecond;
 }
-
-// Indexed by iINCSupervisor::Event; events without a message are only counted.
-static const char* const EVENT_MESSAGES[] = {
-    IX_NULLPTR,
-    "Refused connection: too many connections in handshake",
-    "Refused connection: too many connections in handshake from this client",
-    "Refused handshake: connection limit reached",
-    "Refused handshake: connection limit of this client reached",
-    "Refused handshake",
-    "Closed connection: handshake not completed in time",
-    "Closed connection: protocol violation",
-    "Rejected malformed request",
-    "Ignored message of a type the server does not handle",
-    IX_NULLPTR,
-    "Closed connection: peer stopped answering",
-    "Closed connection: peer stopped reading",
-    "Closed connection: too many pings or handshakes",
-    "Refused stream: channel limit of the connection reached",
-    "Refused subscription: subscription limit of the connection reached",
-    "Refused method call: too many calls awaiting a reply",
-    IX_NULLPTR,
-    "Paused accepting: too many connections in handshake",
-    "Paused accepting: out of descriptors or memory"
-};
-IX_COMPILER_VERIFY(sizeof(EVENT_MESSAGES) / sizeof(EVENT_MESSAGES[0]) == iINCSupervisor::EVENT_COUNT);
-
-static iINCAdmission::Source sourceOf(const iINCDevice* device)
-{
-    iINCAdmission::Source source;
-    source.key = device->peerKey();
-    source.trusted = device->isTrustedPeer();
-    source.transport = device->isDatagram() ? iINCAdmission::DATAGRAM : iINCAdmission::STREAM;
-    return source;
-}
-
-iINCSupervisor::iINCSupervisor(const iString& serverName, xuint32 session, const iINCAdmission::Limits& limits, const std::vector<iINCDevice*>& listeners)
-    : iObject(serverName)
-    , m_session(session)
-    , m_policy(limits)
-    , m_listeners(listeners)
-    , m_liveListeners(listeners)
-    , m_keepaliveInterval(std::max(limits.livenessTimeout / 4, MIN_KEEPALIVE_INTERVAL))
-    , m_resourceBackoff(MIN_RESOURCE_BACKOFF)
-    , m_deadlineTimer(0)
-    , m_keepaliveTimer(0)
-    , m_resumeTimer(0)
-    , m_acceptPaused(false)
-    , m_resourcePaused(false)
-    , m_shuttingDown(false)
-{
-    for (int i = 0; i < EVENT_COUNT; ++i)
-        m_counters[i] = 0;
-
-    for (size_t i = 0; i < m_listeners.size(); ++i)
-        iObject::connect(m_listeners[i], &iINCDevice::errorOccurred, this, &iINCSupervisor::onListenerError, iShell::DirectConnection);
-}
-
-iINCSupervisor::~iINCSupervisor()
-{
-    // A thread that adopted it after its own thread finished returns the timer ids here
-    shutdown();
-}
-
-bool iINCSupervisor::admit(xuint32 id, const iINCDevice* device)
-{
-    if (m_shuttingDown)
-        return false;
-
-    const iINCAdmission::Verdict verdict = m_policy.accept(id, sourceOf(device), monotonicNow());
-    if (iINCAdmission::ADMITTED != verdict) {
-        record((iINCAdmission::REJECTED_PENDING_FULL == verdict) ? EVENT_REJECTED_PENDING_FULL : EVENT_REJECTED_PENDING_PER_CLIENT, device);
-        return false;
-    }
-
-    record(EVENT_ACCEPTED, device);
-    m_resourceBackoff = MIN_RESOURCE_BACKOFF;
-    armDeadlineTimer();
-    updateAcceptGate();
-    return true;
-}
-
-bool iINCSupervisor::establish(xuint32 id, const iINCDevice* device)
-{
-    const iINCAdmission::Verdict verdict = m_policy.establish(id, sourceOf(device), monotonicNow());
-    if (iINCAdmission::ADMITTED != verdict) {
-        record((iINCAdmission::REJECTED_ESTABLISHED_FULL == verdict) ? EVENT_REJECTED_ESTABLISHED_FULL : EVENT_REJECTED_ESTABLISHED_PER_CLIENT, device);
-        return false;
-    }
-
-    if (!m_keepaliveTimer && !m_shuttingDown && (m_policy.limits().livenessTimeout > 0))
-        m_keepaliveTimer = startPreciseTimer(m_keepaliveInterval, 0, CoarseTimer);
-    updateAcceptGate();
-    return true;
-}
-
-void iINCSupervisor::release(xuint32 id)
-{
-    m_policy.remove(id);
-    if (m_keepaliveTimer && (0 == m_policy.establishedCount(iINCAdmission::STREAM))
-        && (0 == m_policy.establishedCount(iINCAdmission::DATAGRAM))) {
-        killTimer(m_keepaliveTimer);
-        m_keepaliveTimer = 0;
-    }
-    updateAcceptGate();
-}
-
-bool iINCSupervisor::allowProbe(const iINCConnection* conn)
-{
-    if (m_policy.allowProbe(conn->connectionId(), monotonicNow()))
-        return true;
-
-    record(EVENT_PROBE_FLOOD, conn);
-    return false;
-}
-
-iINCAdmission::Liveness iINCSupervisor::checkLiveness(const iINCConnection* conn, xuint64 received, xint64 writeBlockedSince)
-{
-    const iINCAdmission::Liveness liveness = m_policy.checkLiveness(conn->connectionId(), received, writeBlockedSince, monotonicNow());
-    switch (liveness) {
-    case iINCAdmission::PROBE:   record(EVENT_KEEPALIVE_PROBE, conn); break;
-    case iINCAdmission::DEAD:    record(EVENT_KEEPALIVE_TIMEOUT, conn); break;
-    case iINCAdmission::STALLED: record(EVENT_WRITE_STALL, conn); break;
-    default: break;
-    }
-    return liveness;
-}
-
-bool iINCSupervisor::count(Event event)
-{
-    ++m_counters[event];
-    return IX_NULLPTR != EVENT_MESSAGES[event];
-}
-
-void iINCSupervisor::report(Event event, const iString& peer, const iString& detail)
-{
-    if (detail.isEmpty())
-        ilog_notice("[", objectName(), "][", peer, "] ", EVENT_MESSAGES[event]);
-    else
-        ilog_notice("[", objectName(), "][", peer, "] ", EVENT_MESSAGES[event], ": ", detail);
-}
-
-void iINCSupervisor::record(Event event)
-{
-    if (count(event))
-        report(event, iString(), iString());
-}
-
-void iINCSupervisor::record(Event event, const iINCConnection* conn, const iString& detail)
-{
-    if (count(event))
-        report(event, conn->peerAddress(), detail);
-}
-
-void iINCSupervisor::record(Event event, const iINCDevice* device, const iString& detail)
-{
-    if (count(event))
-        report(event, device->peerAddress(), detail);
-}
-
-void iINCSupervisor::shutdown()
-{
-    m_shuttingDown = true;
-    if (m_deadlineTimer) killTimer(m_deadlineTimer);
-    if (m_keepaliveTimer) killTimer(m_keepaliveTimer);
-    if (m_resumeTimer) killTimer(m_resumeTimer);
-    m_deadlineTimer = 0;
-    m_keepaliveTimer = 0;
-    m_resumeTimer = 0;
-}
-
-iString iINCSupervisor::metrics() const
-{
-    xuint64 droppedDatagrams = 0;
-    for (size_t i = 0; i < m_listeners.size(); ++i)
-        droppedDatagrams += m_listeners[i]->rejectedDatagrams();
-
-    return iString::asprintf(
-        "\n  admission: pending stream/datagram=%d/%d (peak %d/%d) established stream/datagram=%d/%d (peak %d/%d) "
-        "accepted=%llu refused pending full/per-client=%llu/%llu established full/per-client=%llu/%llu "
-        "handshakeFailures=%llu handshakeTimeouts=%llu protocolViolations=%llu "
-        "malformedRequests=%llu unhandledMessages=%llu keepalive probes/timeouts=%llu/%llu "
-        "writeStalls=%llu pingFloods=%llu quota channels/subscriptions/calls=%llu/%llu/%llu repeatedCalls=%llu "
-        "acceptPauses pending/resource=%llu/%llu datagramsDropped=%llu",
-        m_policy.pendingCount(iINCAdmission::STREAM), m_policy.pendingCount(iINCAdmission::DATAGRAM),
-        m_policy.pendingPeak(iINCAdmission::STREAM), m_policy.pendingPeak(iINCAdmission::DATAGRAM),
-        m_policy.establishedCount(iINCAdmission::STREAM), m_policy.establishedCount(iINCAdmission::DATAGRAM),
-        m_policy.establishedPeak(iINCAdmission::STREAM), m_policy.establishedPeak(iINCAdmission::DATAGRAM),
-        (unsigned long long)m_counters[EVENT_ACCEPTED],
-        (unsigned long long)m_counters[EVENT_REJECTED_PENDING_FULL],
-        (unsigned long long)m_counters[EVENT_REJECTED_PENDING_PER_CLIENT],
-        (unsigned long long)m_counters[EVENT_REJECTED_ESTABLISHED_FULL],
-        (unsigned long long)m_counters[EVENT_REJECTED_ESTABLISHED_PER_CLIENT],
-        (unsigned long long)m_counters[EVENT_HANDSHAKE_FAILED],
-        (unsigned long long)m_counters[EVENT_HANDSHAKE_TIMEOUT],
-        (unsigned long long)m_counters[EVENT_PROTOCOL_VIOLATION],
-        (unsigned long long)m_counters[EVENT_MALFORMED_REQUEST],
-        (unsigned long long)m_counters[EVENT_UNHANDLED_MESSAGE],
-        (unsigned long long)m_counters[EVENT_KEEPALIVE_PROBE],
-        (unsigned long long)m_counters[EVENT_KEEPALIVE_TIMEOUT],
-        (unsigned long long)m_counters[EVENT_WRITE_STALL],
-        (unsigned long long)m_counters[EVENT_PROBE_FLOOD],
-        (unsigned long long)m_counters[EVENT_CHANNEL_QUOTA],
-        (unsigned long long)m_counters[EVENT_SUBSCRIPTION_QUOTA],
-        (unsigned long long)m_counters[EVENT_CALL_QUOTA],
-        (unsigned long long)m_counters[EVENT_REPEATED_CALL],
-        (unsigned long long)m_counters[EVENT_ACCEPT_PAUSED_PENDING],
-        (unsigned long long)m_counters[EVENT_ACCEPT_PAUSED_RESOURCE],
-        (unsigned long long)droppedDatagrams);
-}
-
-bool iINCSupervisor::event(iEvent* e)
-{
-    if (iEvent::Timer != e->type())
-        return iObject::event(e);
-
-    const int timerId = static_cast<iTimerEvent*>(e)->timerId();
-    if (timerId == m_deadlineTimer) {
-        killTimer(m_deadlineTimer);
-        m_deadlineTimer = 0;
-        expireHandshakes();
-        return true;
-    }
-
-    if (timerId == m_keepaliveTimer) {
-        IEMIT livenessCheckDue();
-        return true;
-    }
-
-    if (timerId == m_resumeTimer) {
-        killTimer(m_resumeTimer);
-        m_resumeTimer = 0;
-        m_resourcePaused = false;
-        updateAcceptGate();
-        return true;
-    }
-
-    return iObject::event(e);
-}
-
-void iINCSupervisor::onListenerError(xint32 errorCode)
-{
-    if (INC_ERROR_RESOURCE_UNAVAILABLE == errorCode) {
-        pauseForResources();
-        return;
-    }
-
-    retireListener(static_cast<iINCDevice*>(sender()), errorCode);
-}
-
-void iINCSupervisor::retireListener(iINCDevice* listener, xint32 errorCode)
-{
-    std::vector<iINCDevice*>::iterator it = std::find(m_liveListeners.begin(), m_liveListeners.end(), listener);
-    if (it == m_liveListeners.end())
-        return;
-
-    // The other listeners keep serving; only the failed socket is given up, and with a datagram
-    // listener the connections of its peers, which all use that socket
-    m_liveListeners.erase(it);
-    ilog_error("[", objectName(), "] Listener failed with error ", errorCode, ", ",
-               static_cast<int>(m_liveListeners.size()), " listener(s) left");
-    listener->close();
-
-    if (m_liveListeners.empty() && !m_shuttingDown)
-        IEMIT listenersLost(m_session, errorCode);
-}
-
-void iINCSupervisor::pauseForResources()
-{
-    if (m_resourcePaused || m_shuttingDown)
-        return;
-
-    // Accepting again right away would spin on the same EMFILE; back off until descriptors free up
-    m_resourcePaused = true;
-    record(EVENT_ACCEPT_PAUSED_RESOURCE);
-    m_resumeTimer = startPreciseTimer(m_resourceBackoff, 0, PreciseTimer);
-    m_resourceBackoff = std::min(m_resourceBackoff * 2, MAX_RESOURCE_BACKOFF);
-    updateAcceptGate();
-}
-
-void iINCSupervisor::updateAcceptGate()
-{
-    if (m_shuttingDown)
-        return;
-
-    const bool pause = m_resourcePaused || m_policy.isPendingFull(iINCAdmission::STREAM);
-    if (pause == m_acceptPaused)
-        return;
-
-    // Waiting connections stay in the listen backlog instead of displacing those mid-handshake
-    m_acceptPaused = pause;
-    if (pause && !m_resourcePaused)
-        record(EVENT_ACCEPT_PAUSED_PENDING);
-
-    for (size_t i = 0; i < m_liveListeners.size(); ++i) {
-        // Every peer of a datagram listener shares its socket, so it keeps reading and refuses new peers instead
-        if (!m_liveListeners[i]->isDatagram())
-            m_liveListeners[i]->configEventAbility(!pause, false);
-    }
-}
-
-void iINCSupervisor::armDeadlineTimer()
-{
-    if (m_deadlineTimer || m_shuttingDown)
-        return;
-
-    const xint64 deadline = m_policy.nextDeadline();
-    if (deadline < 0)
-        return;
-
-    const xint64 delay = deadline - monotonicNow();
-    m_deadlineTimer = startPreciseTimer((delay > 0) ? delay : 0, 0, PreciseTimer);
-}
-
-void iINCSupervisor::expireHandshakes()
-{
-    std::vector<xuint32> expired;
-    m_policy.takeExpired(monotonicNow(), expired);
-    for (size_t i = 0; i < expired.size(); ++i)
-        IEMIT handshakeExpired(expired[i]);
-
-    armDeadlineTimer();
-    updateAcceptGate();
-}
-
-void iINCSupervisor::handshakeExpired(xuint32 id) ISIGNAL(handshakeExpired, id)
-
-void iINCSupervisor::livenessCheckDue() ISIGNAL(livenessCheckDue)
-
-void iINCSupervisor::listenersLost(xuint32 session, xint32 errorCode) ISIGNAL(listenersLost, session, errorCode)
 
 } // namespace iShell

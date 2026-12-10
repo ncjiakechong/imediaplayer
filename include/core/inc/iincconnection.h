@@ -30,6 +30,8 @@ class iINCServer;
 class iINCContext;
 class iINCProtocol;
 class iINCConnection;
+class iINCSupervisor;
+struct iINCRouterBridge;
 
 class IX_CORE_EXPORT iINCChannel : public iObject
 {
@@ -62,10 +64,11 @@ protected:
 ///          Server uses this to identify clients and send responses.
 ///
 /// @par Threading
-/// Lives on the server's IO thread. sendEvent() and pingpong() may be called from any thread
-/// until clientDisconnected() for this connection has been delivered; the methods marked
-/// "call from IO thread" belong to the IO thread. The channel table is never shared between
-/// threads: it belongs to the IO thread on the server, and to the context's thread on a client.
+/// Lives on the server IO thread that serves it, for good. sendEvent() and pingpong() may be
+/// called from any thread until clientDisconnected() for this connection has been delivered or
+/// the server's close() was called; the methods marked "call from IO thread" belong to that IO
+/// thread. The channel table is never shared between threads: it belongs to the IO thread on the
+/// server, and to the context's thread on a client.
 class IX_CORE_EXPORT iINCConnection : public iObject
 {
     IX_OBJECT(iINCConnection)
@@ -105,15 +108,15 @@ public:
     /// Closes this connection at once without telling the peer, see byebye(); call from IO thread
     void close();
 
-    /// Tells the peer why the connection ends, then closes it; call from IO thread
-    /// @details The peer receives an INC_MSG_BYEBYE with the error code. A stream connection
-    ///          ignores further requests and sends a FIN behind the BYEBYE; it closes once the peer
-    ///          hung up, or after a second, so the BYEBYE is not lost to a connection reset. A
-    ///          datagram connection closes at once.
-    void byebye(xint32 errorCode);
-
-    /// True once byebye() was called; requests arriving after it are ignored
-    bool isClosing() const { return m_closing; }
+    /// Ends the connection, telling the peer why; call from IO thread
+    /// @param graceful The peer receives an INC_MSG_BYEBYE and answers it with an INC_MSG_BYEBYE_ACK,
+    ///        which closes the connection, as does its hanging up; one not answered within a second
+    ///        is closed all the same. Until then nothing more is sent, and nothing the peer sends
+    ///        but its answer is taken. Otherwise the peer receives an INC_MSG_BYEBYE_ACK of
+    ///        sequence 0, which nothing answers, and the connection closes right after; input
+    ///        still unread then may reset the connection and destroy the notice.
+    /// @note Once a BYEBYE was said, the connection closes at once
+    void byebye(xint32 errorCode, bool graceful = true);
 
     /// Check if connection is still active
     bool isConnected() const;
@@ -185,9 +188,6 @@ private:
     void filterOutgoingFrames(bool enable);
     static bool isReadableChannel(void* connection, xuint32 channelId);
 
-    /// Queues an INC_MSG_BYEBYE without closing, see iINCProtocol::sendByebye()
-    void sendByebye(xint32 errorCode);
-
     /// What admitCall() makes of a call
     enum CallAdmission {
         CALL_ADMITTED,  ///< Hand it to the server
@@ -220,17 +220,17 @@ private:
     void onMessageReceived(const iINCMessage& msg);
     void onBinaryDataReceived(xuint32 channelId, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data);
 
-protected:
-    bool event(iEvent* e) IX_OVERRIDE;
+    /// Closes a connection whose BYEBYE was answered, or went unanswered for too long
+    static void onByebyeFinished(iINCOperation* operation, void* userData);
 
 private:
-    iINCProtocol*           m_protocol;         // Owned protocol instance
+    iINCProtocol* const     m_protocol;         // Owned protocol instance
+    iINCSupervisor*         m_supervisor;       ///< Supervisor of the IO thread serving it; null on a client and once released
+    iINCRouterBridge*       m_bridge;           ///< Set while an iINCRouter forwards it; IO thread only
     xuint32                 m_connId;           // Unique connection ID
     iString                 m_peerName;
     xuint32                 m_peerProtocol;
     iINCHandshake*          m_handshake;        // Handshake handler (server-side only)
-    int                     m_lingerTimer;      ///< Closes a connection that said BYEBYE once its peer keeps it open too long
-    bool                    m_closing;
 
     // Event subscription patterns
     std::vector<iString>    m_subscriptions;
@@ -265,6 +265,7 @@ private:
     friend class iINCServer;
     friend class iINCRouter;
     friend class iINCContext;
+    friend class iINCSupervisor;
     IX_DISABLE_COPY(iINCConnection)
 };
 

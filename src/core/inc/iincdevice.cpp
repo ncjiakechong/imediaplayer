@@ -23,7 +23,6 @@ iINCDevice::iINCDevice(Role role, iObject *parent)
     , m_role(role)
     , m_trustedPeer(false)
     , m_handshakeRequired(false)
-    , m_rejectedDatagrams(0)
 {
 }
 
@@ -128,7 +127,5 @@ void iINCDevice::connected() ISIGNAL(connected)
 void iINCDevice::disconnected() ISIGNAL(disconnected)
 
 void iINCDevice::errorOccurred(xint32 errorCode) ISIGNAL(errorOccurred, errorCode)
-
-void iINCDevice::customer(xintptr action) ISIGNAL(customer, action)
 
 } // namespace iShell

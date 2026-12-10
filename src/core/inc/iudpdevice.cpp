@@ -358,76 +358,84 @@ iByteArray iUDPDevice::readData(xint64 /*maxlen*/, xint64* readErr)
     return iByteArray();
 }
 
-iByteArray iUDPDevice::receiveFrom(xint64* readErr)
+/// Reads an INC message out of a datagram. The datagram lies in the buffer the next one is received
+/// into, so the message gets a copy of its payload, of just that size.
+static bool decodeDatagram(const char* data, xsizetype size, iINCMessage* msg)
 {
-    iByteArray result;
-    // Always allocate full INCMessage size to avoid truncation
-    result.resize(sizeof(iINCMessageHeader) + iINCMessageHeader::MAX_MESSAGE_SIZE);
+    const xsizetype headerSize = static_cast<xsizetype>(sizeof(iINCMessageHeader));
+    if (size < headerSize)
+        return false;
 
-    struct sockaddr_storage srcAddr;
-    socklen_t addrLen = sizeof(srcAddr);
-    ssize_t bytesRead = ::recvfrom(m_sockfd, result.data(), result.size(), 0, (struct sockaddr*)&srcAddr, &addrLen);
+    const xint32 payloadLength = msg->parseHeader(iByteArrayView(data, headerSize));
+    if ((payloadLength < 0) || (payloadLength > iINCMessageHeader::MAX_MESSAGE_SIZE) || (size < headerSize + payloadLength))
+        return false;
 
-    do {
-        if (bytesRead <= 0) break;
+    if (payloadLength > 0)
+        msg->payload().setData(iByteArray(data + headerSize, payloadLength));
+    return true;
+}
 
-        result.resize(static_cast<int>(bytesRead));
-        if (readErr) *readErr = bytesRead;
-
-        if (role() != ROLE_SERVER) {
-            return result;
-        }
-
-        if (readErr) *readErr = 0;
-        xuint64 addrSrcKey = packAddrKey(srcAddr);
-        ClientMap::iterator it = m_addrToChannel.find(addrSrcKey);
-        if (it != m_addrToChannel.end()) {
-            // Data from a known client - route to it
-            it->second->receivedData(result);
-            return iByteArray();
-        }
-
-        // A new source becomes a peer with its address known, as an accepted stream does; it must
-        // open with a handshake where the listener requires one
-        if (!acceptsNewPeer(result.constData(), result.size()))
-            return iByteArray();
-
-        // The owner admits or refuses the peer right away and may even close or delete this listener;
-        // processRx() holds a reference on the event source, which tells whether the listener survived
-        iUDPEventSource* source = static_cast<iUDPEventSource*>(m_eventSource);
-        iUDPClientDevice* newClient = new iUDPClientDevice(this, srcAddr);
-        m_addrToChannel[addrSrcKey] = newClient;
-        IEMIT newConnection(newClient);
-        if (!source->udpDevice())
-            return iByteArray();
-        it = m_addrToChannel.find(addrSrcKey);
-        if (it == m_addrToChannel.end() || it->second != newClient)
-            return iByteArray();
-        newClient->receivedData(result);
-        return iByteArray();
-    } while (false);
-
-    if (bytesRead == 0) {
-        // UDP doesn't have EOF, this shouldn't normally happen
-        if (readErr) *readErr = 0;
-        return iByteArray();
+xsizetype iUDPDevice::receiveDatagram(struct sockaddr_storage* from)
+{
+    // Large enough for any datagram, so none is cut short. Allocated once and exactly: resize()
+    // alone would round the block up to the next power of two
+    const xsizetype bufferSize = static_cast<xsizetype>(maxDatagramSize());
+    if (m_rxBuffer.isEmpty()) {
+        m_rxBuffer.reserve(bufferSize);
+        m_rxBuffer.resize(bufferSize);
     }
+    socklen_t addrLen = sizeof(*from);
+    const ssize_t bytesRead = ::recvfrom(m_sockfd, m_rxBuffer.data(), static_cast<size_t>(bufferSize), 0,
+                                         reinterpret_cast<struct sockaddr*>(from), &addrLen);
+    if (bytesRead >= 0)
+        return static_cast<xsizetype>(bytesRead);
 
-    // bytesRead < 0 - error occurred
     const int error = errno;
     const SocketFailure failure = classifySocketError(error);
     // A listener serves every peer, so one peer's ICMP error or a brief shortage must not stop it
     if ((FAILURE_RETRY == failure) || ((ROLE_SERVER == role()) && (FAILURE_FATAL != failure))) {
         if (FAILURE_RETRY != failure)
             ilog_debug("[", peerAddress(), "] UDP read skipped:", error);
-        if (readErr) *readErr = 0;
-        return iByteArray();
+        return -1;
     }
 
-    if (readErr) *readErr = -1;
     ilog_debug("[", peerAddress(), "] UDP read failed:", error);
     IEMIT errorOccurred(INC_ERROR_DISCONNECTED);
-    return iByteArray();
+    return -1;
+}
+
+void iUDPDevice::routeDatagram(const struct sockaddr_storage& from, const char* data, xsizetype size)
+{
+    const xuint64 key = packAddrKey(from);
+    iINCMessage msg(INC_MSG_INVALID, 0, 0);
+    ClientMap::iterator it = m_addrToChannel.find(key);
+    if (it != m_addrToChannel.end()) {
+        // Data from a known client - route to it
+        if (decodeDatagram(data, size, &msg))
+            it->second->receivedMessage(msg);
+        return;
+    }
+
+    // A new source becomes a peer with its address known, as an accepted stream does; it must
+    // open with a handshake where the listener requires one
+    if (!acceptsNewPeer(data, size))
+        return;
+
+    // Read before the peer is announced, whose receiver may run an event loop that receives again
+    const bool valid = decodeDatagram(data, size, &msg);
+
+    // The owner admits or refuses the peer right away and may even close or delete this listener;
+    // processRx() holds a reference on the event source, which tells whether the listener survived
+    iUDPEventSource* source = static_cast<iUDPEventSource*>(m_eventSource);
+    iUDPClientDevice* newClient = new iUDPClientDevice(this, from);
+    m_addrToChannel[key] = newClient;
+    IEMIT newConnection(newClient);
+    if (!source->udpDevice())
+        return;
+    it = m_addrToChannel.find(key);
+    if ((it == m_addrToChannel.end()) || (it->second != newClient) || !valid)
+        return;
+    newClient->receivedMessage(msg);
 }
 
 xint64 iUDPDevice::writeData(const iByteArray& /*data*/)
@@ -503,16 +511,19 @@ void iUDPDevice::processRx()
     // Limit iterations to avoid starving other event sources
     static const int MAX_BATCH = 64;
     for (int i = 0; i < MAX_BATCH; ++i) {
-        iByteArray data = receiveFrom(IX_NULLPTR);
-        if (!source->udpDevice()) break;
-        if (data.isEmpty() || data.size() < static_cast<int>(sizeof(iINCMessageHeader))) break;
+        struct sockaddr_storage from;
+        const xsizetype size = receiveDatagram(&from);
+        if (!source->udpDevice() || (size < 0)) break;
+        // An empty datagram carries no message, nor makes its source a peer
+        if (0 == size) continue;
 
-        iINCMessage msg(INC_MSG_INVALID, 0, 0);
-        xint32 payloadLen = msg.parseHeader(iByteArrayView(data.constData(), sizeof(iINCMessageHeader)));
-        if (payloadLen < 0 || static_cast<xint64>(data.size()) < static_cast<xint64>(sizeof(iINCMessageHeader) + payloadLen)) break;
-
-        msg.payload().setData(data.mid(sizeof(iINCMessageHeader), payloadLen));
-        IEMIT messageReceived(msg);
+        if (ROLE_SERVER == role()) {
+            routeDatagram(from, m_rxBuffer.constData(), size);
+        } else {
+            iINCMessage msg(INC_MSG_INVALID, 0, 0);
+            if (decodeDatagram(m_rxBuffer.constData(), size, &msg))
+                IEMIT messageReceived(msg);
+        }
         if (!source->udpDevice()) break;
     }
     source->deref();
@@ -574,8 +585,7 @@ bool iUDPDevice::startEventMonitoring(iEventDispatcher* dispatcher)
         return false;
     }
 
-    m_eventSource->attach(dispatcher ? dispatcher : iEventDispatcher::instance());
-    return true;
+    return m_eventSource->attach(dispatcher ? dispatcher : iEventDispatcher::instance()) >= 0;
 }
 
 void iUDPDevice::configEventAbility(bool read, bool write)

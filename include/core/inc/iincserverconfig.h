@@ -65,7 +65,9 @@ public:
     // A client is a unix user or an IP address (IPv6 per /64). Loopback peers, peers running as
     // the server's own user and trustedClients() only count toward the global limits. Stream
     // (TCP, unix) and datagram (UDP, RTP) connections are counted apart, each against the full
-    // limits, since the source of a datagram can be forged. A value <= 0 is unlimited.
+    // limits, since the source of a datagram can be forged. The per-client limits count the
+    // connections of listeners that accept on one IO thread together (see ioThreadPoolSize()); the
+    // global limits cover the whole server. A value <= 0 is unlimited.
 
     /// Connections that completed their handshake; one more is refused with a BYEBYE of INC_ERROR_TOO_MANY_CONNS
     int maxConnections() const { return m_maxConnections; }
@@ -163,8 +165,35 @@ public:
     void setNiceLevel(int level) { m_niceLevel = level; }
 
     // ===== Threading =====
+    // Each listen URL forms a cluster: its listener accepts on one IO thread, and its stream
+    // connections are served on up to clusterThreads() threads leased from a pool shared by all
+    // listeners. Every cluster uses the same settings. An accepted connection stays on the thread
+    // it was given. With more than one IO thread, the handle*() overrides of different
+    // connections may run concurrently.
+
+    /// Runs the server's I/O on threads of its own; without them, on the thread that owns the server
     bool enableIOThread() const { return m_enableIOThread; }
     void setEnableIOThread(bool enable) { m_enableIOThread = enable; }
+
+    /// IO threads of the whole server (default 1: every listener shares one). Listeners accept on
+    /// threads of their own while there are enough, and share them round robin otherwise.
+    int ioThreadPoolSize() const { return m_ioThreadPoolSize; }
+    void setIOThreadPoolSize(int size) { m_ioThreadPoolSize = size; }
+
+    /// Threads one listener serves its connections on, the one it accepts on included (default 1).
+    /// A datagram listener always uses one, since its peers share the listener's socket.
+    int clusterThreads() const { return m_clusterThreads; }
+    void setClusterThreads(int threads) { m_clusterThreads = threads; }
+
+    /// Connections the least busy thread of a listener serves before the listener leases another
+    /// (default 64). A leased thread goes back to the pool once it serves no connection, where any
+    /// listener may lease it; one the listener can do without takes no new connections.
+    int clusterSpawnThreshold() const { return m_clusterSpawnThreshold; }
+    void setClusterSpawnThreshold(int connections) { m_clusterSpawnThreshold = connections; }
+
+    /// How long a pool thread no listener uses waits before it ends (<= 0: never, the default)
+    int ioThreadIdleTimeoutMs() const { return m_ioThreadIdleTimeoutMs; }
+    void setIOThreadIdleTimeoutMs(int timeout) { m_ioThreadIdleTimeoutMs = timeout; }
 
 private:
     // Protocol version policy
@@ -209,6 +238,10 @@ private:
 
     // Threading
     bool m_enableIOThread;  // Default: enabled for thread safety
+    int m_ioThreadPoolSize;
+    int m_clusterThreads;
+    int m_clusterSpawnThreshold;
+    int m_ioThreadIdleTimeoutMs;
 };
 
 } // namespace iShell

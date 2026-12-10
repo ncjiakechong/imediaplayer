@@ -3,7 +3,7 @@
 /// All rights reserved.
 /////////////////////////////////////////////////////////////////
 /// @file    iincadmission.h
-/// @brief   Connection admission and liveness supervision of an INC server
+/// @brief   Connection admission and liveness rules of an INC server
 /// @version 1.0
 /// @author  ncjiakechong@gmail.com
 /////////////////////////////////////////////////////////////////
@@ -18,7 +18,8 @@
 #include <unordered_map>
 #endif
 
-#include <core/kernel/iobject.h>
+#include <core/thread/iatomiccounter.h>
+#include <core/utils/ishareddata.h>
 #include <core/utils/istring.h>
 
 #include "inc/iincdevice.h"
@@ -26,7 +27,6 @@
 
 namespace iShell {
 
-class iINCConnection;
 class iINCServerConfig;
 
 /// @brief Admission and liveness rules of an INC server, free of I/O and timers
@@ -37,6 +37,12 @@ class iINCServerConfig;
 ///          Connections from the same source key share the per-source limits; trusted peers,
 ///          sources in a trusted range and peers without a key only count toward the global ones.
 ///          Every call takes the current time, so a fake clock can drive it.
+///
+///          Several IO threads apply the rules at once without a lock. The global counts are in
+///          a Ledger they share, the per-source counts in the Sources of the thread that accepted
+///          the connection, and both change by atomic operations only. The rest of a connection's
+///          state belongs to the policy of the thread serving it: charge() counts a connection on
+///          the thread that accepts it, and track() registers it on the thread that serves it.
 class IX_CORE_EXPORT iINCAdmission
 {
 public:
@@ -87,7 +93,8 @@ public:
         REJECTED_PENDING_FULL,
         REJECTED_PENDING_PER_SOURCE,
         REJECTED_ESTABLISHED_FULL,
-        REJECTED_ESTABLISHED_PER_SOURCE
+        REJECTED_ESTABLISHED_PER_SOURCE,
+        REJECTED_NOT_PENDING        ///< Never accepted, expired or removed
     };
 
     enum Liveness {
@@ -97,7 +104,121 @@ public:
         STALLED   ///< Data queued for the peer made no write progress for the whole timeout
     };
 
-    explicit iINCAdmission(const Limits& limits);
+    class Sources;
+
+    /// @brief What the IO threads of a listening server share: its limits, its connection counts, and
+    ///        the per-source counts of each thread that accepts connections
+    /// @details A supervisor holds it, and so does a connection on its way to another IO thread, so it
+    ///          goes with the last of them whichever IO thread that is.
+    class IX_CORE_EXPORT Ledger : public iSharedData
+    {
+    public:
+        /// Called on whichever thread filled the pending table of a transport or made room in it
+        typedef void (*GateHandler)(void* context, Transport transport, bool full);
+
+        /// @param sourceTables Threads accepting connections, each counting them per source in a table of its own
+        explicit Ledger(const Limits& limits, int sourceTables = 0);
+        ~Ledger();
+
+        /// Call before the first connection is charged
+        void setGateHandler(GateHandler handler, void* context);
+
+        const Limits& limits() const { return m_limits; }
+
+        /// The per-source table of the accepting thread with that index, or null for any other thread
+        Sources* sources(int index) const;
+
+        bool isPendingFull(Transport transport) const;
+        int pendingCount(Transport transport) const;
+        int establishedCount(Transport transport) const;
+        int pendingPeak(Transport transport) const { return m_pendingPeak[transport].value(); }
+        int establishedPeak(Transport transport) const { return m_establishedPeak[transport].value(); }
+
+    private:
+        bool isEstablishedFull(Transport transport) const;
+        bool chargePending(Transport transport);
+        bool promote(Transport transport);
+        void release(Transport transport, bool pending);
+        void notify(Transport transport, xuint64 before, xuint64 after);
+
+        const Limits m_limits;
+        GateHandler m_gateHandler;
+        void* m_gateContext;
+        Sources* m_sources;
+        const int m_sourceTables;
+        iAtomicCounter<xuint64> m_counts[TRANSPORT_COUNT];  ///< Pending in the low half, established in the high half
+        iAtomicCounter<int> m_pendingPeak[TRANSPORT_COUNT];
+        iAtomicCounter<int> m_establishedPeak[TRANSPORT_COUNT];
+
+        friend class iINCAdmission;
+        IX_DISABLE_COPY(Ledger)
+    };
+
+    /// @brief Per-source counts of the connections that the listeners of one thread accept
+    /// @details Only that thread adds a source, and only it erases one that no connection counts
+    ///          against any more. Any thread counts through the source its connection holds, which
+    ///          stays in place while other sources come and go.
+    class IX_CORE_EXPORT Sources
+    {
+    public:
+        /// The connections of one source; only the thread owning its table makes it count one more
+        struct Load
+        {
+            explicit Load(Sources* table) : owner(table) {}
+
+            bool isIdle() const
+            {
+                for (int i = 0; i < TRANSPORT_COUNT; ++i) {
+                    if (0 != counts[i].value())
+                        return false;
+                }
+                return true;
+            }
+
+            Sources* owner;
+            iAtomicCounter<xuint64> counts[TRANSPORT_COUNT];  ///< Packed like the ledger's
+        };
+
+        Sources();
+
+    private:
+        #if __cplusplus >= 201103L
+        struct KeyHash
+        {
+            size_t operator()(const iINCPeerKey& key) const
+            { return std::hash<xuint64>()(key.value ^ (static_cast<xuint64>(key.kind) << 62)); }
+        };
+        typedef std::unordered_map<iINCPeerKey, Load, KeyHash, std::equal_to<iINCPeerKey>,
+                                   iCacheAllocator<std::pair<const iINCPeerKey, Load> > > LoadMap;
+        #else
+        typedef std::map<iINCPeerKey, Load> LoadMap;
+        #endif
+
+        const Load* find(const iINCPeerKey& key) const;
+        Load* acquire(const iINCPeerKey& key);
+        void sweep();
+
+        LoadMap m_loads;
+        iAtomicCounter<int> m_idle;  ///< Sources left without connections since the last sweep, about
+
+        friend class iINCAdmission;
+        IX_DISABLE_COPY(Sources)
+    };
+
+    /// What accepting a connection charged; it goes along to the thread that serves the connection
+    struct Ticket
+    {
+        Ticket() : transport(STREAM), load(IX_NULLPTR), acceptedAt(0) {}
+
+        Transport transport;
+        Sources::Load* load;    ///< Counts of its source; null when it is not charged to one
+        xint64 acceptedAt;      ///< Start of its handshake deadline
+    };
+
+    /// The policy of one IO thread of a server: counts go to the ledger its threads share, and the
+    /// connections this thread accepts are charged to its sources
+    /// @param sources Null on a thread that accepts no connection, which never calls charge()
+    iINCAdmission(const Limits& limits, Ledger& ledger, Sources* sources);
 
     /// The limits a server configuration sets; malformed trusted ranges are logged and skipped
     static Limits limitsOf(const iINCServerConfig& config);
@@ -108,32 +229,51 @@ public:
 
     const Limits& limits() const { return m_limits; }
 
-    /// Registers a pending connection; its handshake deadline starts now and is never extended
+    /// Counts a new connection as pending; call on the thread that accepted it
+    Verdict charge(const Source& source, xint64 now, Ticket& ticket);
+
+    /// Gives back what charge() counted for a connection that was never registered; any thread
+    static void refund(Ledger& ledger, const Ticket& ticket);
+
+    /// Registers a charged connection that this thread serves; its handshake deadline runs from
+    /// the charge and is never extended
+    void track(xuint32 id, const Ticket& ticket);
+
+    /// charge() and track() at once
     Verdict accept(xuint32 id, const Source& source, xint64 now);
 
-    /// Moves a connection to established, registering it if it was never accepted; the established
-    /// limits are checked against @a source as it is known at the handshake
-    Verdict establish(xuint32 id, const Source& source, xint64 now);
+    /// Moves a pending connection to established, counted against the source it was accepted from
+    Verdict establish(xuint32 id, xint64 now);
 
-    /// Forgets a connection; unknown ids are ignored
-    void remove(xuint32 id);
+    /// Forgets a connection and gives back what it counted; unknown ids are ignored
+    /// @param established Set to whether it was established, if given
+    void remove(xuint32 id, bool* established = IX_NULLPTR);
 
-    bool isPendingFull(Transport transport) const;
+    bool isPendingFull(Transport transport) const { return m_ledger->isPendingFull(transport); }
     bool isEstablished(xuint32 id) const;
-    int pendingCount(Transport transport) const { return m_pending[transport]; }
-    int establishedCount(Transport transport) const { return m_established[transport]; }
-    int pendingPeak(Transport transport) const { return m_pendingPeak[transport]; }
-    int establishedPeak(Transport transport) const { return m_establishedPeak[transport]; }
+    int pendingCount(Transport transport) const { return m_ledger->pendingCount(transport); }
+    int establishedCount(Transport transport) const { return m_ledger->establishedCount(transport); }
+    int pendingPeak(Transport transport) const { return m_ledger->pendingPeak(transport); }
+    int establishedPeak(Transport transport) const { return m_ledger->establishedPeak(transport); }
+
+    /// Established connections registered with this policy
+    int localEstablished() const { return m_localEstablished; }
 
     /// Earliest handshake deadline, or -1 when none is pending
     xint64 nextDeadline() const;
 
-    /// Removes the pending connections whose deadline passed, oldest first, and appends their ids
-    void takeExpired(xint64 now, std::vector<xuint32>& expired);
+    /// Removes the pending connection whose deadline passed first
+    /// @param id Set to its id
+    /// @return false when no deadline has passed
+    bool takeExpired(xint64 now, xuint32* id);
 
     /// Rates an established connection from its count of received messages and from when its
     /// queued writes last made progress (0 when nothing is queued)
     Liveness checkLiveness(xuint32 id, xuint64 received, xint64 writeBlockedSince, xint64 now);
+
+    /// Neither the handshake deadline nor the liveness rating ends a connection from now on, as one
+    /// that said BYEBYE is ended by the answer or its own timeout; it counts until remove()
+    void stopTiming(xuint32 id);
 
     /// Counts a PING or handshake; false once the peer went over its budget for the current second
     bool allowProbe(xuint32 id, xint64 now);
@@ -150,163 +290,35 @@ private:
     {
         Entry();
 
-        iINCPeerKey source;              ///< Null when not charged to a source
+        Ticket ticket;
         DeadlineQueue::iterator deadline;
         xint64 lastActivity;
         xint64 probeWindow;
         xuint64 received;
         int probes;
-        Transport transport;
         bool established;
-        bool hasDeadline;
+        bool hasDeadline;   ///< Pending: its handshake deadline is queued; established: keepalive rates it. See stopTiming()
         bool probed;
     };
 
-    struct Load
-    {
-        Load();
-        bool isIdle() const;
-
-        int pending[TRANSPORT_COUNT];
-        int established[TRANSPORT_COUNT];
-    };
-
     #if __cplusplus >= 201103L
-    struct KeyHash
-    {
-        size_t operator()(const iINCPeerKey& key) const
-        { return std::hash<xuint64>()(key.value ^ (static_cast<xuint64>(key.kind) << 62)); }
-    };
     typedef std::unordered_map<xuint32, Entry, std::hash<xuint32>, std::equal_to<xuint32>,
                                iCacheAllocator<std::pair<const xuint32, Entry> > > EntryMap;
-    typedef std::unordered_map<iINCPeerKey, Load, KeyHash, std::equal_to<iINCPeerKey>,
-                               iCacheAllocator<std::pair<const iINCPeerKey, Load> > > LoadMap;
     #else
     typedef std::map<xuint32, Entry> EntryMap;
-    typedef std::map<iINCPeerKey, Load> LoadMap;
     #endif
 
     bool isCharged(const Source& source) const;
-    void release(const iINCPeerKey& source, Transport transport, bool pending);
+    static void release(Ledger& ledger, const Ticket& ticket, bool pending);
 
     Limits m_limits;
+    Ledger* m_ledger;
+    Sources* m_sources;
     EntryMap m_entries;
-    LoadMap m_loads;
-    DeadlineQueue m_deadlines;  ///< Deadlines are accept time plus a constant, so arrival order is deadline order
-    int m_pending[TRANSPORT_COUNT];
-    int m_established[TRANSPORT_COUNT];
-    int m_pendingPeak[TRANSPORT_COUNT];
-    int m_establishedPeak[TRANSPORT_COUNT];
-};
+    DeadlineQueue m_deadlines;  ///< Ordered by deadline; connections arrive in about that order
+    int m_localEstablished;
 
-/// @brief Applies the admission policy for one listening session of an iINCServer
-/// @details Lives on the server's IO thread, next to the connections it watches. It owns the
-///          handshake deadline, keepalive and accept-backoff timers, stops accepting while the
-///          stream pending table is full or descriptors run out, retires listeners that fail for
-///          good, and keeps the counters that dumpMetrics() reports. It knows connections only by
-///          id and asks the server, through its signals, for whatever must happen to them.
-class IX_CORE_EXPORT iINCSupervisor : public iObject
-{
-    IX_OBJECT(iINCSupervisor)
-public:
-    enum Event {
-        EVENT_ACCEPTED,
-        EVENT_REJECTED_PENDING_FULL,
-        EVENT_REJECTED_PENDING_PER_CLIENT,
-        EVENT_REJECTED_ESTABLISHED_FULL,
-        EVENT_REJECTED_ESTABLISHED_PER_CLIENT,
-        EVENT_HANDSHAKE_FAILED,
-        EVENT_HANDSHAKE_TIMEOUT,
-        EVENT_PROTOCOL_VIOLATION,
-        EVENT_MALFORMED_REQUEST,
-        EVENT_UNHANDLED_MESSAGE,
-        EVENT_KEEPALIVE_PROBE,
-        EVENT_KEEPALIVE_TIMEOUT,
-        EVENT_WRITE_STALL,
-        EVENT_PROBE_FLOOD,
-        EVENT_CHANNEL_QUOTA,
-        EVENT_SUBSCRIPTION_QUOTA,
-        EVENT_CALL_QUOTA,
-        EVENT_REPEATED_CALL,
-        EVENT_ACCEPT_PAUSED_PENDING,
-        EVENT_ACCEPT_PAUSED_RESOURCE,
-        EVENT_COUNT
-    };
-
-    /// @param session Listening session of the server, echoed by listenersLost()
-    iINCSupervisor(const iString& serverName, xuint32 session, const iINCAdmission::Limits& limits,
-                   const std::vector<iINCDevice*>& listeners);
-    ~iINCSupervisor();
-
-    const iINCAdmission::Limits& limits() const { return m_policy.limits(); }
-
-    /// A device was accepted; false means it must be closed
-    bool admit(xuint32 id, const iINCDevice* device);
-
-    /// The connection finished its handshake; false means it must be refused
-    bool establish(xuint32 id, const iINCDevice* device);
-
-    /// The connection is gone
-    void release(xuint32 id);
-
-    bool isEstablished(xuint32 id) const { return m_policy.isEstablished(id); }
-
-    /// Counts a PING or handshake of the connection; false means it floods
-    bool allowProbe(const iINCConnection* conn);
-
-    /// Rates an established connection for livenessCheckDue() and counts what needs doing
-    iINCAdmission::Liveness checkLiveness(const iINCConnection* conn, xuint64 received, xint64 writeBlockedSince);
-
-    /// Counts an event for dumpMetrics() and logs it as a notice, a level ilog still limits, since
-    /// peers can repeat most events at will
-    void record(Event event);
-    void record(Event event, const iINCConnection* conn, const iString& detail = iString());
-    void record(Event event, const iINCDevice* device, const iString& detail = iString());
-
-    /// Stops its timers and leaves the listeners alone from now on; call on its own thread
-    void shutdown();
-
-    /// One line of admission counters for dumpMetrics()
-    iString metrics() const;
-
-// signals:
-    /// A pending connection did not complete its handshake in time; it no longer counts as pending
-    void handshakeExpired(xuint32 id);
-
-    /// Time to rate every established connection with checkLiveness()
-    void livenessCheckDue();
-
-    /// The last listener failed for good
-    void listenersLost(xuint32 session, xint32 errorCode);
-
-protected:
-    bool event(iEvent* e) IX_OVERRIDE;
-
-private:
-    bool count(Event event);
-    void report(Event event, const iString& peer, const iString& detail);
-    void onListenerError(xint32 errorCode);
-    void retireListener(iINCDevice* listener, xint32 errorCode);
-    void pauseForResources();
-    void updateAcceptGate();
-    void armDeadlineTimer();
-    void expireHandshakes();
-
-    xuint32                 m_session;
-    iINCAdmission           m_policy;
-    std::vector<iINCDevice*> m_listeners;   ///< Every listener of the session, for metrics
-    std::vector<iINCDevice*> m_liveListeners;
-    xint64                  m_keepaliveInterval;
-    xint64                  m_resourceBackoff;
-    int                     m_deadlineTimer;
-    int                     m_keepaliveTimer;
-    int                     m_resumeTimer;
-    bool                    m_acceptPaused;
-    bool                    m_resourcePaused;
-    bool                    m_shuttingDown;
-    xuint64                 m_counters[EVENT_COUNT];
-
-    IX_DISABLE_COPY(iINCSupervisor)
+    IX_DISABLE_COPY(iINCAdmission)
 };
 
 } // namespace iShell

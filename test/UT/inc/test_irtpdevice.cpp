@@ -56,15 +56,24 @@ TEST(RtpInterfaceRegression, WildcardPreservesRequestedAddressFamily)
     EXPECT_EQ(iString("0.0.0.0"), device.localAddress());
 }
 
+// The datagram a gathered send puts on the wire
+static iByteArray gathered(const struct iovec* iov, int count)
+{
+    iByteArray datagram;
+    for (int i = 0; i < count; ++i)
+        datagram.append(static_cast<const char*>(iov[i].iov_base), static_cast<xsizetype>(iov[i].iov_len));
+    return datagram;
+}
+
 class ScriptedRtpDevice : public iRtpDevice {
 public:
     explicit ScriptedRtpDevice(Role role) : iRtpDevice(role), attempts(0) { setMaxPayloadSize(24); }
     std::vector<iByteArray> sent;
     iByteArray blocked;
     int attempts;
-    xint64 sendToClient(const void*, const iByteArray& packet) override { return transmit(packet); }
+    xint64 sendToClient(const void*, const struct iovec* iov, int count) override { return transmit(gathered(iov, count)); }
 protected:
-    xint64 sendDatagram(const iByteArray& packet) override { return transmit(packet); }
+    xint64 sendDatagram(const struct iovec* iov, int count) override { return transmit(gathered(iov, count)); }
 private:
     xint64 transmit(const iByteArray& packet) {
         ++attempts;
@@ -108,6 +117,36 @@ TEST(RtpBackpressureRegression, ClientResumesTheSameFragmentAfterWouldBlock)
     ASSERT_EQ(1u, device.sent.size());
     EXPECT_EQ(static_cast<xint64>(sizeof(iINCMessageHeader)) + message.payload().size(), device.writeMessage(message, 0));
     verifyPackets(device, message);
+}
+
+TEST(RtpBackpressureRegression, AnotherMessageAfterWouldBlockStartsOver)
+{
+    ScriptedRtpDevice device(iINCDevice::ROLE_CLIENT);
+    iINCMessage blocked(INC_MSG_EVENT, 1, 1);
+    blocked.payload().putBytes(iByteArray(100, 'x'));
+    EXPECT_EQ(0, device.writeMessage(blocked, 0));
+    ASSERT_EQ(1u, device.sent.size());
+    iRtpPacket first;
+    ASSERT_TRUE(iRtpPacket::decode(device.sent[0].constData(), device.sent[0].size(), &first));
+
+    // Shorter than where the blocked one stopped, so resuming would read past its end
+    iINCMessage other(INC_MSG_EVENT, 1, 2);
+    other.payload().putBytes(iByteArray(2, 'y'));
+    device.sent.clear();
+    EXPECT_EQ(static_cast<xint64>(sizeof(iINCMessageHeader)) + other.payload().size(), device.writeMessage(other, 0));
+
+    iByteArray wire;
+    for (size_t index = 0; index < device.sent.size(); ++index) {
+        iRtpPacket packet;
+        ASSERT_TRUE(iRtpPacket::decode(device.sent[index].constData(), device.sent[index].size(), &packet));
+        EXPECT_NE(first.header().timestamp, packet.header().timestamp);
+        EXPECT_EQ(index + 1 == device.sent.size(), packet.header().marker);
+        wire.append(packet.payload());
+    }
+    const iINCMessageHeader header = other.header();
+    iByteArray expected(reinterpret_cast<const char*>(&header), sizeof(header));
+    expected.append(other.payload().data());
+    EXPECT_EQ(expected, wire);
 }
 
 TEST(RtpBackpressureRegression, ServerPeerResumesWithoutRegeneratingSequence)
@@ -205,7 +244,11 @@ public:
     CapturingRtpDevice() : iRtpDevice(iINCDevice::ROLE_CLIENT) {}
     std::vector<iByteArray> sent;
 protected:
-    xint64 sendDatagram(const iByteArray& packet) override { sent.push_back(packet); return packet.size(); }
+    xint64 sendDatagram(const struct iovec* iov, int count) override
+    {
+        sent.push_back(gathered(iov, count));
+        return sent.back().size();
+    }
 };
 
 class DeletingReceiver : public iObject {
@@ -419,5 +462,43 @@ TEST(DatagramListenerRegression, NewPeerIsAnnouncedOnlyWithItsHandshake)
             iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
         ASSERT_NE(nullptr, peer.get());
         EXPECT_EQ(std::vector<int>(1, INC_MSG_HANDSHAKE), received);
+    }
+}
+
+TEST(RtpReassemblyRegression, MessageKeepsABufferOfItsOwnSize)
+{
+    // Fragments of the default size, and ones so small that the INC header spans two of them
+    const xsizetype payloadSizes[] = {10000, 200};
+    const xsizetype fragmentSizes[] = {1200, 24};
+    for (int round = 0; round < 2; ++round) {
+        SCOPED_TRACE(round);
+        iRtpDevice server(iINCDevice::ROLE_SERVER);
+        ASSERT_EQ(0, server.bindOn(iString("127.0.0.1"), 0));
+        iObject observer;
+        std::unique_ptr<iINCDevice> peer;
+        std::vector<iINCMessage> received;
+        ASSERT_TRUE(iObject::connect(&server, &iINCDevice::newConnection, &observer, [&](iINCDevice* device) {
+            peer.reset(device);
+            iObject::connect(device, &iINCDevice::messageReceived, &observer,
+                             [&](iINCMessage message) { received.push_back(message); });
+        }));
+        iRtpDevice client(iINCDevice::ROLE_CLIENT);
+        client.setMaxPayloadSize(fragmentSizes[round]);
+        ASSERT_EQ(0, client.connectToHost(iString("127.0.0.1"), server.localPort()));
+        iINCMessage message(INC_MSG_EVENT, 1, 1);
+        message.payload().setData(iByteArray(payloadSizes[round], 'r'));
+        ASSERT_GT(client.writeMessage(message, 0), 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (received.empty() && (std::chrono::steady_clock::now() < deadline)) {
+            pollfd readable = {server.socketDescriptor(), POLLIN, 0};
+            if (::poll(&readable, 1, 50) > 0)
+                server.processRx();
+        }
+
+        ASSERT_EQ(1u, received.size());
+        const iByteArray payload = received[0].payload().data();
+        EXPECT_EQ(message.payload().data(), payload);
+        // Put back together in a buffer of exactly the message, sized once its header was in
+        EXPECT_EQ(static_cast<xsizetype>(sizeof(iINCMessageHeader)) + payload.size(), payload.capacity());
     }
 }

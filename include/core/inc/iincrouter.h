@@ -16,11 +16,6 @@
 #define IINCROUTER_H
 
 #include <list>
-#if __cplusplus >= 201103L
-#include <unordered_map>
-#else
-#include <map>
-#endif
 
 #include <core/inc/iincserver.h>
 #include <core/utils/istring.h>
@@ -29,6 +24,7 @@
 namespace iShell {
 
 class iINCProtocol;
+struct iINCRouterBridge;
 
 /// @brief Transparent connection proxy for INC
 /// @details Inherits iINCServer to accept downstream clients. For each client,
@@ -39,6 +35,7 @@ class iINCProtocol;
 /// - **Per-Client Upstream**: Each client gets its own upstream connection
 /// - **SHM Passthrough**: memfd/shmName forwarded directly when local
 /// - **Zero ID Mapping**: seqNum and channelId pass through unchanged
+/// - **Same Thread**: An upstream connection is served on the IO thread of its client
 class IX_CORE_EXPORT iINCRouter : public iINCServer
 {
     IX_OBJECT(iINCRouter)
@@ -61,7 +58,8 @@ public:
     void setMaxHopCount(xuint8 maxHops) { m_maxHopCount = maxHops; }
 
 // signals:
-    /// Emitted when upstream connection to target server is established
+    /// Emitted when upstream connection to target server is established; never for a client already
+    /// reported gone. The client connection is valid as in the iINCServer signals (see Threading there).
     void upstreamConnected(iINCConnection* conn, iString targetServer);
 
     /// Emitted when upstream connection to target server fails
@@ -77,70 +75,60 @@ protected:
     void handleBinaryData(iINCConnection*, xuint32, xuint32, bool, xint64, const iByteArray&) IX_OVERRIDE {}
 
 private:
-    /// Per-client bridge: data + signal receiver (plain struct, defined in .cpp)
-    struct ClientBridge;
     struct PendingForward;
 
     /// Handle Router-specific handshake (Phase 1 + Phase 2 + Phase 3)
     void handleRouterHandshake(iINCConnection* conn, const iINCMessage& msg);
 
     /// Handle HANDSHAKE_ACK from upstream: validate, build ACK for downstream
-    void handleHandshakeAck(ClientBridge* bridge, const iINCMessage& msg);
+    void handleHandshakeAck(iINCRouterBridge* bridge, const iINCMessage& msg);
 
     /// Handle STREAM_OPEN: check if both legs are local for SHM passthrough
-    void handleStreamOpen(ClientBridge* bridge, iINCConnection* conn, const iINCMessage& msg);
+    void handleStreamOpen(iINCRouterBridge* bridge, iINCConnection* conn, const iINCMessage& msg);
 
     /// Handle STREAM_OPEN_ACK from upstream: enable SHM passthrough if negotiated
-    void handleStreamOpenAck(ClientBridge* bridge, const iINCMessage& msg);
+    void handleStreamOpenAck(iINCRouterBridge* bridge, const iINCMessage& msg);
 
     /// Called when upstream message is received — forward to downstream
-    void onUpstreamMessage(ClientBridge* bridge, const iINCMessage& msg);
+    void onUpstreamMessage(iINCRouterBridge* bridge, const iINCMessage& msg);
 
     /// Called when upstream binary data is received — forward to downstream
-    void onUpstreamBinaryData(ClientBridge* bridge, xuint32 channel, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data);
+    void onUpstreamBinaryData(iINCRouterBridge* bridge, xuint32 channel, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data);
 
     /// Called when downstream binary data is received — forward to upstream
-    void onDownstreamBinaryData(ClientBridge* bridge, xuint32 channel, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data);
+    void onDownstreamBinaryData(iINCRouterBridge* bridge, xuint32 channel, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data);
     /// Completes a reliable downstream->upstream forward: the downstream client
     /// is acknowledged only after the upstream confirms delivery (end-to-end
     /// reliability + inflight-window back-pressure for local->external bridges).
     static void onUpstreamForwardComplete(iINCOperation* op, void* userData);
 
     // Cancel and drop all in-flight reliable forwards for a bridge.
-    void cancelPendingForwards(ClientBridge* bridge);
+    void cancelPendingForwards(iINCRouterBridge* bridge);
 
     /// Called when upstream connection has an error
-    void onUpstreamError(ClientBridge* bridge, xint32 errorCode);
+    void onUpstreamError(iINCRouterBridge* bridge, xint32 errorCode);
 
     /// Called when upstream device disconnects
-    void onUpstreamDisconnected(ClientBridge* bridge);
+    void onUpstreamDisconnected(iINCRouterBridge* bridge);
 
     /// Resolve the route for a client connection.
     /// Matches conn->peerAddress(true) (scheme-prefixed) against route table.
     /// @return Target URL on match, empty string if no route matches
     iString resolveRoute(const iINCConnection* conn) const;
 
-    /// Find bridge by downstream connection ID
-    ClientBridge* findBridge(xuint32 connId);
-
-    /// Clean up and remove a bridge; its upstream is told BYEBYE with errorCode
-    void removeBridge(xuint32 connId, xint32 errorCode);
+    /// Clean up and remove the bridge of a client connection; with @a tellUpstream the upstream is
+    /// told with @a errorCode that the bridge ends, which an upstream that ended it itself is not
+    void removeBridge(iINCConnection* conn, xint32 errorCode, bool tellUpstream = true);
 
     /// Handle upstream connected: send handshake
-    void handleUpstreamConnected(ClientBridge* bridge);
+    void handleUpstreamConnected(iINCRouterBridge* bridge);
 
     /// Handle upstream raw message: handshake ACK or forwarding
-    void handleUpstreamRawMessage(ClientBridge* bridge, const iINCMessage& msg);
+    void handleUpstreamRawMessage(iINCRouterBridge* bridge, const iINCMessage& msg);
 
-    /// Slot: downstream client disconnected → remove bridge
-
-    // Bridge map: downstream connId -> ClientBridge
-    #if __cplusplus >= 201103L
-    typedef std::unordered_map<xuint32, ClientBridge*> BridgeMap;
-    #else
-    typedef std::map<xuint32, ClientBridge*> BridgeMap;
-    #endif
-    BridgeMap m_bridges;
+    /// Emit their signal on the owner thread unless the session that queued them has closed since
+    void notifyUpstreamConnected(xuint32 session, iINCConnection* conn, iString targetServer);
+    void notifyUpstreamFailed(xuint32 session, iINCConnection* conn, iString targetServer, xint32 errorCode);
 
     /// Route table entry: fromPattern matches client transport address,
     /// toTarget is the absolute URL of the upstream server.
@@ -155,6 +143,7 @@ private:
     // Maximum hop count
     xuint8 m_maxHopCount;
 
+    friend struct iINCRouterBridge;
     IX_DISABLE_COPY(iINCRouter)
 };
 

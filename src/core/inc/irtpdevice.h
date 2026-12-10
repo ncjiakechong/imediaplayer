@@ -13,6 +13,7 @@
 
 #include <map>
 #include <vector>
+#include <sys/uio.h>
 #if __cplusplus >= 201103L
 #include <unordered_map>
 #endif
@@ -27,6 +28,27 @@ class iEventSource;
 class iEventDispatcher;
 class iRtpClientDevice;
 class iINCMessage;
+struct iRtpHeader;
+
+/// @brief Puts the INC messages of one RTP source back together from their fragments
+/// @details The fragments of a message share a timestamp and carry consecutive sequence numbers; a
+///          gap drops the message. Once its INC header is in, the message gets a buffer of exactly
+///          its size, so later fragments never move it and its payload pins no more than the message.
+class iRtpReassembler
+{
+public:
+    iRtpReassembler();
+
+    /// Takes a copy of a fragment's payload; true when it completed a message, which is then in *msg
+    bool add(const iRtpHeader& header, const char* data, xsizetype size, iINCMessage* msg);
+    void reset();
+
+private:
+    iByteArray m_accum;
+    xuint32    m_timestamp;
+    xuint16    m_expectSeq;
+    bool       m_have;
+};
 
 /// @brief RTP-over-UDP INC transport device.
 /// @details A datagram transport (like iUDPDevice) whose wire format is RTP
@@ -42,6 +64,20 @@ class IX_CORE_EXPORT iRtpDevice : public iINCDevice
     friend class iRtpEventSource;
 public:
     static const char* SCHEME;  ///< "rtp"
+
+    /// How far a message sent as RTP fragments got; a fragment that would block goes out again unchanged
+    struct Fragments
+    {
+        Fragments() : offset(0), total(0), maxPayload(0), timestamp(0), message(0), seq(0), active(false) {}
+
+        xsizetype offset;       ///< Into [INC header][payload]
+        xsizetype total;
+        xsizetype maxPayload;
+        xuint32   timestamp;
+        xuint32   message;      ///< INC sequence number of the message
+        xuint16   seq;          ///< Of the next fragment
+        bool      active;
+    };
 
     explicit iRtpDevice(Role role, iObject* parent = IX_NULLPTR);
     virtual ~iRtpDevice();
@@ -89,20 +125,22 @@ public:
     int getSocketError();
 
     // --- Server multi-client support ---
-    /// Send a pre-encoded RTP packet to a specific client address (sockaddr_storage*).
-    virtual xint64 sendToClient(const void* clientSockaddr, const iByteArray& data);
+    /// Send one RTP datagram, gathered from iov, to a specific client address (sockaddr_storage*).
+    virtual xint64 sendToClient(const void* clientSockaddr, const struct iovec* iov, int count);
     /// Remove a client device from the routing table (called when it closes).
     void removeClient(iRtpClientDevice* client);
 
-    /// Fragment an INC message ([header][payload]) into encoded RTP packets.
-    static void buildPackets(const iINCMessage& msg, xuint32 ssrc, xuint16& seq,
-                             xuint32 timestamp, xsizetype maxPayload,
-                             std::vector<iByteArray>& out);
+    /// Sends msg as RTP fragments, resuming where tx stands, to client, or to this device's peer when
+    /// null. Each fragment goes out behind its RTP header straight from the message. Returns the
+    /// message size once all went out, 0 when one would block, and -1 on failure.
+    xint64 sendFragments(Fragments& tx, const iINCMessage& msg, xuint32 ssrc, xuint16& seq,
+                         xuint32& timestamp, const void* client);
 
 protected:
     iByteArray readData(xint64 maxlen, xint64* readErr) IX_OVERRIDE;
     xint64 writeData(const iByteArray& data) IX_OVERRIDE;
-    virtual xint64 sendDatagram(const iByteArray& data);
+    /// Send one RTP datagram, gathered from iov, to the peer.
+    virtual xint64 sendDatagram(const struct iovec* iov, int count);
 
 private:
     bool createSocket(int family);
@@ -110,7 +148,6 @@ private:
     void updateLocalInfo();
     bool bindToInterface(const char* ifname);
     void updatePeerFromRaw(const void* srcAddr);   ///< sockaddr_storage*
-    void emitMessageFromAccum();
     void closePeers();
 
     int            m_sockfd;
@@ -128,16 +165,11 @@ private:
     xuint16        m_txSeq;
     xuint32        m_txTimestamp;
     xsizetype      m_maxPayload;
+    Fragments      m_tx;
 
-    size_t         m_txPacketIndex;
-    xint64         m_txMessageSize;
-    std::vector<iByteArray> m_txPackets;
-
-    // RTP receive reassembly state
-    iByteArray     m_rxAccum;
-    xuint32        m_rxTimestamp;
-    xuint16        m_rxExpectSeq;
-    bool           m_rxHave;
+    // RTP receive state
+    iByteArray     m_rxBuffer;      ///< Every datagram is received into it; reassembly copies out of it
+    iRtpReassembler m_rx;
 
     // Server multi-client routing (per-peer iRtpClientDevice)
     #if __cplusplus >= 201103L

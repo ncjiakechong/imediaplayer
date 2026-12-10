@@ -84,10 +84,6 @@ public:
     ///       is shared, as with a sent array, data() copies it first like for any shared array.
     static iByteArray acquireBuffer(iMemPool* pool, xsizetype size);
 
-    /// Queues an INC_MSG_BYEBYE telling the peer that this side closes the connection, and why
-    /// @note Nothing is sent once the device closed
-    void sendByebye(xuint32 channel, xint32 errorCode);
-
     /// Flush send queue (write pending messages)
     void flush();
 
@@ -113,16 +109,18 @@ public:
     /// with INC_ERROR_CHANNEL. Set and cleared on that thread.
     void setChannelFilter(ChannelFilter filter, void* owner);
 
-    /// Half-closes the device once everything queued so far is written; messages sent after
-    /// this are dropped with INC_ERROR_DISCONNECTED
+    /// Half-closes the device once everything queued so far is written, as after a BYEBYE: a message
+    /// sent from then on fails with INC_ERROR_DISCONNECTED, and of what the peer sends only its
+    /// BYEBYE or BYEBYE_ACK is taken. Call on this protocol's thread
     void closeWrite();
 
     /// Release operation and associated resources (e.g. SHM slots)
     /// Called when operation is cancelled or timed out by the user
     void releaseOperation(iINCOperation* op);
 
-    /// Cancel all pending operations with the given error code.
-    /// Called when the connection is closing to unblock waiting callers.
+    /// Fails every operation in flight with @a errorCode and drops what is queued, for a connection
+    /// that closes. Nothing is written from then on, not even the FIN of closeWrite(), and a message
+    /// sent, also from the callback of one of those operations, fails at once with INC_ERROR_DISCONNECTED.
     void cancelAllOperations(int errorCode);
 
 // signals:
@@ -163,42 +161,43 @@ private:
         bool deleted;
     };
 
-    iINCDevice*             m_device;
-    iAtomicCounter<xuint32> m_seqCounter;
+    /// What the write side still does
+    enum WriteState {
+        WRITE_OPEN,         ///< Takes messages and writes them
+        WRITE_DRAINING,     ///< closeWrite(): takes no more, writes what is queued, then half-closes
+        WRITE_SHUT,         ///< Half-closed once what was queued went out
+        WRITE_ABORTED       ///< cancelAllOperations() or destruction: takes and writes nothing, not even a FIN
+    };
 
-    // Message queuing
-    std::queue<iINCMessage> m_sendQueue;
-
-    bool                    m_isPassthrough;
-    int                     m_cachedPeerMemFd;
-
-    // Partial write buffer (for incomplete writes)
-    xint64                  m_partialSendOffset;  ///< Bytes already sent
-    xint64                  m_writeBlockedSince;
-    bool                    m_writeClosing;       ///< closeWrite() was called
-    bool                    m_writeShut;          ///< The device was half-closed
-
-    ChannelFilter           m_channelFilter;
-    void*                   m_channelFilterOwner;
-
-    // Shared memory support for zero-copy binary transfer
-    iByteArray              m_pollName;
-    iAtomicPointer<iMemPool> m_memPool;
-    iAtomicPointer<iMemImport> m_memImport;
-
-    // Operation tracking (centralized in protocol layer) with custom allocator
     #if __cplusplus >= 201103L
-    typedef std::unordered_map<xuint32, iINCOperation*, 
+    typedef std::unordered_map<xuint32, iINCOperation*,
                      std::hash<xuint32>, std::equal_to<xuint32>,
                      iCacheAllocator<std::pair<const xuint32, iINCOperation*> > > OperationsMap;
     #else
     typedef std::map<xuint32, iINCOperation*, std::less<xuint32> > OperationsMap;
     #endif
-    OperationsMap               m_operations;  ///< Maps seqNum -> operation (uses lock-free pool)
-    iSharedDataPointer<iINCOperationPool> m_opPool;
 
-    iINCMetrics                 m_metrics;     ///< Per-connection metrics (lock-free)
-    DeleteGuard*                m_deleteGuard;
+    // Set once built
+    iINCDevice* const       m_device;               ///< The transport; the protocol deletes it
+    const bool              m_isPassthrough;        ///< A Router's: binary frames go up as plain messages, their shared memory unresolved
+
+    // Any thread
+    iAtomicCounter<xuint32> m_seqCounter;           ///< Next sequence number; 0 is skipped
+    iSharedDataPointer<iINCOperationPool> m_opPool; ///< Storage of operations, holding the pool and exporter their leases need
+    iAtomicPointer<iMemPool> m_memPool;             ///< m_opPool's pool, stored last by enableMempool() to publish it, for mempool()
+    iAtomicPointer<iMemImport> m_memImport;         ///< Resolves the peer's shared memory references; published by enableMempool()
+    iINCMetrics             m_metrics;              ///< Lock-free; senders also count on their own threads
+
+    // This protocol's thread
+    std::queue<iINCMessage> m_sendQueue;            ///< Messages not written out in full yet
+    xint64                  m_partialSendOffset;    ///< Bytes of the front message written so far
+    xint64                  m_writeBlockedSince;    ///< See writeBlockedSince()
+    WriteState              m_writeState;
+    OperationsMap           m_operations;           ///< Requests by sequence number, waiting for their reply
+    ChannelFilter           m_channelFilter;        ///< See setChannelFilter()
+    void*                   m_channelFilterOwner;
+    int                     m_cachedPeerMemFd;      ///< Memory fd the peer last passed along a message, for imports; -1 before
+    DeleteGuard*            m_deleteGuard;          ///< Innermost guard around a callback that may delete the protocol
 
     IX_DISABLE_COPY(iINCProtocol)
 };

@@ -90,6 +90,8 @@ public:
     bool routerSignalFired = false;
     iString routedTarget;
     bool upstreamDisconnected = false;
+    bool clientReady = false;
+    iString readyPeerName;
 
     iMutex mutex;
     iCondition condition;
@@ -125,6 +127,13 @@ public:
         iScopedLock<iMutex> lock(mutex);
         routerSignalFired = true;
         routedTarget = target;
+    }
+
+    // Wakes no waiter: connectViaRouter() waits for the client, which may get its answer after this
+    void onClientReady(iINCConnection* conn) {
+        iScopedLock<iMutex> lock(mutex);
+        clientReady = true;
+        readyPeerName = conn->peerName();
     }
 
     void onBackendDisconnected(iINCConnection*) {
@@ -167,6 +176,8 @@ public:
         routerSignalFired = false;
         routedTarget.clear();
         upstreamDisconnected = false;
+        clientReady = false;
+        readyPeerName.clear();
     }
 };
 
@@ -196,6 +207,8 @@ public:
         if (router && helper) {
             iObject::disconnect(router, &iINCRouter::upstreamConnected,
                               helper, &RouterTestHelper::onUpstreamConnected);
+            iObject::disconnect(router, &iINCServer::clientReady,
+                              helper, &RouterTestHelper::onClientReady);
         }
         if (server) {
             server->close();
@@ -267,6 +280,8 @@ public:
 
         iObject::connect(router, &iINCRouter::upstreamConnected,
                         helper, &RouterTestHelper::onUpstreamConnected);
+        iObject::connect(router, &iINCServer::clientReady,
+                        helper, &RouterTestHelper::onClientReady);
 
         for (int port = 20100; port < 20200; port++) {
             iString url = iString("tcp://127.0.0.1:") + iString::number(port);
@@ -511,6 +526,20 @@ TEST_P(INCRouterTest, BasicRouting) {
     iScopedLock<iMutex> lock(helper->mutex);
     EXPECT_TRUE(helper->routerSignalFired);
     EXPECT_FALSE(helper->routedTarget.isEmpty());
+}
+
+TEST_P(INCRouterTest, RoutedConnectionNamesTheClient) {
+    ASSERT_TRUE(startServer());
+    ASSERT_TRUE(startRouter());
+    ASSERT_TRUE(connectViaRouter());
+
+    // clientReady() is queued to the router's thread, maybe behind the answer the client waited for
+    iScopedLock<iMutex> lock(helper->mutex);
+    for (int attempt = 0; attempt < 50 && !helper->clientReady; ++attempt)
+        helper->condition.wait(helper->mutex, 100);
+    ASSERT_TRUE(helper->clientReady);
+    // The upstream's name comes with upstreamConnected(); the peer of the connection is the client
+    EXPECT_EQ(iString("RouterTestClient"), helper->readyPeerName);
 }
 
 TEST_P(INCRouterTest, ClosingRouterDisconnectsActiveUpstream) {

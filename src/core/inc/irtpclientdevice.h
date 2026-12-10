@@ -15,11 +15,9 @@
 
 #include <core/utils/ibytearray.h>
 #include "inc/iincdevice.h"
+#include "inc/irtpdevice.h"
 
 namespace iShell {
-
-class iRtpDevice;
-class iRtpPacket;
 
 /// @brief Virtual device representing a single RTP peer on a server.
 /// @details References the parent iRtpDevice (not owned). Reassembles the
@@ -50,16 +48,15 @@ public:
 
     virtual xint64 writeMessage(const iINCMessage& msg, xint64 offset) IX_OVERRIDE;
 
-    /// Feed one decoded RTP packet from this peer; reassembles + emits messages.
-    void receivedPacket(const iRtpPacket& packet);
+    /// Feed the payload of one RTP packet from this peer, still in the listener's receive buffer;
+    /// reassembles + emits messages.
+    void receivedPacket(const iRtpHeader& header, const char* payload, xsizetype size);
 
 protected:
     iByteArray readData(xint64 maxlen, xint64* readErr) IX_OVERRIDE;
     xint64 writeData(const iByteArray& data) IX_OVERRIDE;
 
 private:
-    void emitMessageFromAccum();
-
     iRtpDevice*             m_server;       ///< Parent server device (not owned)
     struct sockaddr_storage m_clientAddr;
     xuint64                 m_addrKey;
@@ -69,16 +66,10 @@ private:
     xuint32  m_ssrc;
     xuint16  m_txSeq;
     xuint32  m_txTimestamp;
-
-    size_t   m_txPacketIndex;
-    xint64   m_txMessageSize;
-    std::vector<iByteArray> m_txPackets;
+    iRtpDevice::Fragments m_tx;
 
     // RTP receive reassembly state (this peer -> server)
-    iByteArray m_rxAccum;
-    xuint32    m_rxTimestamp;
-    xuint16    m_rxExpectSeq;
-    bool       m_rxHave;
+    iRtpReassembler m_rx;
 
     IX_DISABLE_COPY(iRtpClientDevice)
 };

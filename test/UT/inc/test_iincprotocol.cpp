@@ -248,6 +248,64 @@ TEST_F(OperationRegression, CancellationCallbackCanDeleteProtocolWithPendingOper
         EXPECT_NE(iINCOperation::STATE_RUNNING, operations[index]->getState());
 }
 
+/// Sends another request each time one finishes, as a sender keeping a window of requests in flight
+/// does; a request refused at once leaves it nothing to wait for, which ends the chain
+struct RefillingSender
+{
+    iINCProtocol* protocol;
+    int finished;
+    int refused;
+
+    static void onFinished(iINCOperation*, void* data)
+    {
+        RefillingSender* sender = static_cast<RefillingSender*>(data);
+        // Bounds the run should every request sent here be cancelled in turn
+        if (++sender->finished > 100)
+            return;
+
+        iINCMessage request(INC_MSG_PING, 1, sender->protocol->nextSequence());
+        iSharedDataPointer<iINCOperation> next = sender->protocol->sendMessage(request);
+        ASSERT_TRUE(next);
+        if (iINCOperation::STATE_RUNNING == next->getState()) {
+            next->setFinishedCallback(&RefillingSender::onFinished, sender);
+            return;
+        }
+        EXPECT_EQ(INC_ERROR_DISCONNECTED, next->errorCode());
+        ++sender->refused;
+    }
+};
+
+TEST_F(OperationRegression, CancellationEndsThoughCallbacksSendAgain)
+{
+    RefillingSender sender = { protocol, 0, 0 };
+    iSharedDataPointer<iINCOperation> operations[2];
+    for (int index = 0; index < 2; ++index) {
+        iINCMessage request(INC_MSG_PING, 1, protocol->nextSequence());
+        operations[index] = protocol->sendMessage(request);
+        ASSERT_TRUE(operations[index]);
+        operations[index]->setFinishedCallback(&RefillingSender::onFinished, &sender);
+    }
+
+    protocol->cancelAllOperations(INC_ERROR_DISCONNECTED);
+    EXPECT_EQ(2, sender.finished);
+    EXPECT_EQ(2, sender.refused);
+}
+
+TEST_F(OperationRegression, DeletionEndsThoughCallbacksSendAgain)
+{
+    RefillingSender sender = { protocol, 0, 0 };
+    iINCMessage request(INC_MSG_PING, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> operation = protocol->sendMessage(request);
+    ASSERT_TRUE(operation);
+    operation->setFinishedCallback(&RefillingSender::onFinished, &sender);
+
+    delete protocol;
+    protocol = nullptr;
+    device = nullptr;
+    EXPECT_EQ(1, sender.finished);
+    EXPECT_EQ(1, sender.refused);
+}
+
 TEST_F(OperationRegression, WriteFailureCallbackCanDeleteProtocol)
 {
     device->setMode(iIODevice::ReadOnly);

@@ -83,7 +83,10 @@ public:
     /// Detach from channel (async, returns immediately)
     /// @note Stream enters DETACHING state, waits for server confirmation.
     ///       Listen to stateChanged(STATE_DETACHED) to know when fully detached.
-    ///       Safe to call multiple times.
+    ///       Safe to call multiple times. It also ends reattaching, of a stream still waiting to
+    ///       be reattached too: the stream stays detached until attach() is called again.
+    ///       Called while attaching, it detaches at once; a channel the server still grants is
+    ///       closed when the grant arrives.
     /// @example
     ///   stream->detach();  // Returns immediately
     ///   connect(stream, &iINCStream::stateChanged, [](State state) {
@@ -145,31 +148,27 @@ private:
     /// Handle context state changes
     void onContextStateChanged(iINCContext::State previous, iINCContext::State current);
 
-    /// Cleanup pending operations on stream destruction
-    void cleanupPendingOps();
+    /// Cancels the channel request in flight, whose callback would come back to the stream
+    void cancelChannelOp();
 
     /// Set state and emit stateChanged signal with previous state
     void setState(State newState);
 
-    void scheduleReconnect();
+    void scheduleReattach();
     bool event(iEvent* e) IX_OVERRIDE;
 
 
-    iINCContext*            m_context;      ///< Associated context (owns protocol)
-    State                   m_state;        ///< Stream state
-    State                   m_customState;  ///< custom requested state
-    Mode                    m_mode;         ///< Stream mode
+    iINCContext* const      m_context;      ///< Never null; the stream must not be used once the context is deleted
+    State                   m_state;        ///< Where the channel is; state() reports DETACHED as ATTACHING while a reattach is due
+    State                   m_reportedState;  ///< The state() that stateChanged() reported last
+    Mode                    m_mode;         ///< The mode attach() asked for, which a lost channel is reattached in; MODE_NONE once detach() is called
     xuint32                 m_channelId;    ///< Channel ID for routing (0 = not allocated)
 
-    // Auto-reconnect timer ID (using iObject::startTimer/killTimer)
-    int                     m_reconnectTimerId;
-    int                     m_reconnectAttempts;
+    // Reattaching a lost channel, by the reconnect settings of the context's configuration
+    int                     m_reattachTimerId;
+    int                     m_reattachAttempts;  ///< Since the channel was last attached; they end at maxReconnectAttempts()
 
-    int                     m_reconnectIntervalMs;
-    int                     m_maxReconnectAttempts;
-
-    // Pending operations tracking (manually manage refcount)
-    std::list<iINCOperation*> m_pendingOps; ///< Track operations with our callbacks
+    iSharedDataPointer<iINCOperation> m_channelOp;  ///< The STREAM_OPEN or STREAM_CLOSE request in flight; its callback goes through the context
 
     friend class iINCContext;
     IX_DISABLE_COPY(iINCStream)

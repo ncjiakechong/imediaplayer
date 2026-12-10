@@ -161,6 +161,87 @@ TEST_F(iUDPClientDeviceTest, ReadData) {
     close(clientSock);
 }
 
+TEST_F(iUDPClientDeviceTest, ReceivedPayloadKeepsJustItsOwnBytes) {
+    ASSERT_EQ(m_serverDevice->bindOn("127.0.0.1", 0), INC_OK);
+    iObject observer;
+    std::unique_ptr<iINCDevice> peer;
+    iINCMessage atServer(INC_MSG_INVALID, 0, 0);
+    iObject::connect(m_serverDevice, &iINCDevice::newConnection, &observer, [&](iINCDevice* device) {
+        peer.reset(device);
+        iObject::connect(device, &iINCDevice::messageReceived, &observer, [&](iINCMessage message) { atServer = message; });
+    });
+    iUDPDevice client(iINCDevice::ROLE_CLIENT);
+    ASSERT_EQ(0, client.connectToHost(iString("127.0.0.1"), m_serverDevice->localPort()));
+    iINCMessage atClient(INC_MSG_INVALID, 0, 0);
+    iObject::connect(&client, &iINCDevice::messageReceived, &observer, [&](iINCMessage message) { atClient = message; });
+
+    // A listener reads one from its peer, a client one from its listener
+    iINCMessage request(INC_MSG_METHOD_CALL, 1, 100);
+    request.payload().setData("HelloUDP");
+    ASSERT_GT(client.writeMessage(request, 0), 0);
+    for (int i = 0; (i < 50) && (INC_MSG_INVALID == atServer.type()); ++i) {
+        m_serverDevice->processRx();
+        usleep(10000);
+    }
+    ASSERT_NE(nullptr, peer.get());
+    ASSERT_GT(peer->writeMessage(request, 0), 0);
+    for (int i = 0; (i < 50) && (INC_MSG_INVALID == atClient.type()); ++i) {
+        client.processRx();
+        usleep(10000);
+    }
+
+    // Each payload has a buffer of its own size, not one as large as any datagram can be
+    ASSERT_EQ(INC_MSG_METHOD_CALL, atServer.type());
+    ASSERT_EQ(INC_MSG_METHOD_CALL, atClient.type());
+    EXPECT_EQ("HelloUDP", atServer.payload().data().toStdString());
+    EXPECT_EQ("HelloUDP", atClient.payload().data().toStdString());
+    EXPECT_EQ(8, atServer.payload().data().capacity());
+    EXPECT_EQ(8, atClient.payload().data().capacity());
+}
+
+TEST_F(iUDPClientDeviceTest, EmptyDatagramMakesNoPeer) {
+    ASSERT_EQ(m_serverDevice->bindOn("127.0.0.1", 0), INC_OK);
+    iObject observer;
+    std::unique_ptr<iINCDevice> peer;
+    int announced = 0;
+    iINCMessage received(INC_MSG_INVALID, 0, 0);
+    iObject::connect(m_serverDevice, &iINCDevice::newConnection, &observer, [&](iINCDevice* device) {
+        ++announced;
+        peer.reset(device);
+        iObject::connect(device, &iINCDevice::messageReceived, &observer, [&](iINCMessage message) { received = message; });
+    });
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(sock, 0);
+    struct sockaddr_in server;
+    memset(&server, 0, sizeof(server));
+    server.sin_family = AF_INET;
+    server.sin_addr.s_addr = inet_addr("127.0.0.1");
+    server.sin_port = htons(m_serverDevice->localPort());
+
+    // An empty datagram carries no message, so its source does not become a peer by it
+    ASSERT_EQ(0, sendto(sock, "", 0, 0, (struct sockaddr*)&server, sizeof(server)));
+    for (int i = 0; i < 5; ++i) {
+        m_serverDevice->processRx();
+        usleep(10000);
+    }
+    EXPECT_EQ(0, announced);
+
+    // Its first message does
+    iINCMessage msg(INC_MSG_METHOD_CALL, 1, 100);
+    msg.payload().setData("HelloUDP");
+    iINCMessageHeader hdr = msg.header();
+    iByteArray packet((const char*)&hdr, sizeof(hdr));
+    packet.append(msg.payload().data());
+    ASSERT_EQ(packet.size(), sendto(sock, packet.constData(), packet.size(), 0, (struct sockaddr*)&server, sizeof(server)));
+    for (int i = 0; (i < 50) && (INC_MSG_INVALID == received.type()); ++i) {
+        m_serverDevice->processRx();
+        usleep(10000);
+    }
+    ::close(sock);
+    EXPECT_EQ(1, announced);
+    EXPECT_EQ(INC_MSG_METHOD_CALL, received.type());
+}
+
 TEST_F(iUDPClientDeviceTest, WriteData) {
     // 1. Bind server
     ASSERT_EQ(m_serverDevice->bindOn("127.0.0.1", 0), INC_OK);

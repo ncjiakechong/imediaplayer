@@ -60,7 +60,8 @@ public:
     struct sockaddr_storage clientAddr() const { return m_clientAddr; }
 
     virtual xint64 writeMessage(const iINCMessage& msg, xint64 offset) IX_OVERRIDE;
-    void receivedData(const iByteArray& data);
+    /// Delivers a message the listener read out of a datagram from this peer
+    void receivedMessage(const iINCMessage& msg);
 
 protected:
     iByteArray readData(xint64 maxlen, xint64* readErr) IX_OVERRIDE;

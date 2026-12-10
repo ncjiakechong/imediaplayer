@@ -9,7 +9,6 @@
 /// @author  ncjiakechong@gmail.com
 /////////////////////////////////////////////////////////////////
 
-#include <algorithm>
 #include <core/io/ilog.h>
 #include <core/kernel/ievent.h>
 #include <core/inc/iincstream.h>
@@ -33,17 +32,13 @@ iINCStream::iINCStream(const iStringView& name, iINCContext* context, iObject* p
     : iINCChannel(name.toString(), parent)
     , m_context(context)
     , m_state(STATE_DETACHED)
-    , m_customState(STATE_DETACHED)
+    , m_reportedState(STATE_DETACHED)
     , m_mode(MODE_NONE)
     , m_channelId(0)  // Will be allocated by server during attach()
-    , m_reconnectTimerId(0)
-    , m_reconnectAttempts(0)
-    , m_reconnectIntervalMs(0)
-    , m_maxReconnectAttempts(0)
+    , m_reattachTimerId(0)
+    , m_reattachAttempts(0)
 {
     IX_ASSERT(context != IX_NULLPTR);
-    m_reconnectIntervalMs = context->m_config.reconnectIntervalMs();
-    m_maxReconnectAttempts = context->m_config.maxReconnectAttempts();
 
     // Monitor context state changes
     iObject::connect(context, &iINCContext::stateChanged, this, &iINCStream::onContextStateChanged);
@@ -52,25 +47,26 @@ iINCStream::iINCStream(const iStringView& name, iINCContext* context, iObject* p
 
 iINCStream::~iINCStream()
 {
-    if (m_reconnectTimerId != 0) {
-        killTimer(m_reconnectTimerId);
-        m_reconnectTimerId = 0;
+    if (m_reattachTimerId != 0) {
+        killTimer(m_reattachTimerId);
+        m_reattachTimerId = 0;
     }
 
     // CRITICAL: First detach to trigger graceful channel release
     if (m_channelId) m_context->unregisterChannel(m_channelId);
     detach();
-    cleanupPendingOps();
+    cancelChannelOp();
 }
 
 iINCStream::State iINCStream::state() const
 {
-    if ((STATE_DETACHED != m_state) && (STATE_DETACHING != m_state)) {
+    // Only a lost channel is reported as being attached again; detach() drops m_mode before DETACHING
+    if (STATE_DETACHED != m_state) {
         return m_state;
     }
 
     if ((m_mode & MODE_READWRITE)
-        && (m_reconnectAttempts < m_maxReconnectAttempts)
+        && (m_reattachAttempts < m_context->m_config.maxReconnectAttempts())
         && (iINCContext::STATE_FAILED != m_context->state())
         && (iINCContext::STATE_TERMINATED != m_context->state())) {
         return STATE_ATTACHING;
@@ -83,11 +79,11 @@ void iINCStream::setState(State newState)
 {
     m_state = newState;
     State current = state();
-    if (current == m_customState) return;
+    if (current == m_reportedState) return;
 
-    State previous = m_customState;
-    m_customState = current;
-    if (STATE_ATTACHED == m_state) { m_reconnectAttempts = 0; }
+    State previous = m_reportedState;
+    m_reportedState = current;
+    if (STATE_ATTACHED == m_state) { m_reattachAttempts = 0; }
     if (previous != current) { IEMIT stateChanged(previous, current); }
 }
 
@@ -99,13 +95,13 @@ bool iINCStream::attach(Mode mode)
     }
 
     // Check if context is connected
-    if (!m_context || m_context->state() != iINCContext::STATE_CONNECTED) {
-        ilog_error("[", objectName(), "][", m_channelId, "] Context not ready, state=", m_context ? m_context->state() : -1);
+    if (m_context->state() != iINCContext::STATE_CONNECTED) {
+        ilog_error("[", objectName(), "][", m_channelId, "] Context not ready, state=", m_context->state());
         return false;
     }
 
     m_mode = mode;
-    cleanupPendingOps();
+    cancelChannelOp();
     setState(STATE_ATTACHING);
 
     // Request channel from server (async, non-blocking)
@@ -116,10 +112,7 @@ bool iINCStream::attach(Mode mode)
         return false;
     }
 
-    // Track this operation and set callback for completion
-    // Manually manage refcount - add ref when tracking
-    op->ref();
-    m_pendingOps.push_back(op.data());
+    m_channelOp = op;
     op->setFinishedCallback(&iINCContext::onStreamOperationFinished, m_context);
 
     ilog_info("[", objectName(), "][", m_channelId, "] Stream entering ATTACHING state, waiting for server allocation");
@@ -128,13 +121,22 @@ bool iINCStream::attach(Mode mode)
 
 void iINCStream::detach()
 {
+    // The channel is no longer wanted: nothing reattaches it, and state() reports what it really is
+    m_mode = MODE_NONE;
+    if (m_reattachTimerId != 0) {
+        killTimer(m_reattachTimerId);
+        m_reattachTimerId = 0;
+    }
+
     if (m_state == STATE_DETACHED || m_state == STATE_DETACHING) {
-        return;  // Already detached or detaching
+        // A lost channel waiting to be reattached was reported as ATTACHING
+        setState(m_state);
+        return;
     }
 
     // Cancel pending attach if still in progress
     // Just transition to DETACHED state - the operation callback will check state
-    cleanupPendingOps();
+    cancelChannelOp();
     if (m_state == STATE_ATTACHING) {
         ilog_info("[", objectName(), "][", m_channelId, "] Detach called during attach, transitioning to DETACHED");
         m_channelId = 0;
@@ -152,14 +154,6 @@ void iINCStream::detach()
     // Enter DETACHING state
     setState(STATE_DETACHING);
 
-    // Send async release request to server
-    if (!m_context) {
-        // No context, force detach
-        m_channelId = 0;
-        setState(STATE_DETACHED);
-        return;
-    }
-
     iSharedDataPointer<iINCOperation> op = m_context->releaseChannel(m_channelId);
     if (!op) {
         // Failed to send release request, force detach
@@ -170,10 +164,7 @@ void iINCStream::detach()
         return;
     }
 
-    // Track this operation and set callback
-    // Manually manage refcount - add ref when tracking
-    op->ref();
-    m_pendingOps.push_back(op.data());
+    m_channelOp = op;
     op->setFinishedCallback(&iINCContext::onStreamOperationFinished, m_context);
     ilog_info("[", objectName(), "][", m_channelId, "] Stream entering DETACHING state");
 }
@@ -214,8 +205,9 @@ void iINCStream::ackDataReceived(xuint32 seqNum, bool broadcast, xint32 size)
 
 void iINCStream::onChannelOperationFinished(iSharedDataPointer<iINCOperation> operation)
 {
-    if (std::find(m_pendingOps.begin(), m_pendingOps.end(), operation.data()) == m_pendingOps.end())
+    if (operation != m_channelOp)
         return;
+    m_channelOp.reset();
 
     if (STATE_ATTACHING == m_state)
         channelAllocationFinished(operation);
@@ -228,21 +220,13 @@ void iINCStream::channelAllocationFinished(iSharedDataPointer<iINCOperation> ope
     iINCStream* stream = this;
     iINCOperation* op = operation.data();
 
-    // Remove from pending operations list and release reference
-    std::list<iINCOperation*>::iterator it = std::find(stream->m_pendingOps.begin(), stream->m_pendingOps.end(), op);
-    if (it == stream->m_pendingOps.end())
-        return;
-
-    stream->m_pendingOps.erase(it);
-    op->deref();
-
     // Check operation failed or timeout
     if (iINCOperation::STATE_FAILED == op->getState() || iINCOperation::STATE_TIMEOUT == op->getState()) {
         ilog_error("[", stream->objectName(), "][", stream->m_channelId, "][", op->sequenceNumber(),
                     "] Channel allocation failed with error code:", op->errorCode());
         iObject::invokeMethod(stream, &iINCStream::setState, STATE_DETACHED);
         iObject::invokeMethod(stream, &iINCStream::error, op->errorCode());
-        iObject::invokeMethod(stream, &iINCStream::scheduleReconnect);
+        iObject::invokeMethod(stream, &iINCStream::scheduleReattach);
         return;
     }
 
@@ -259,7 +243,7 @@ void iINCStream::channelAllocationFinished(iSharedDataPointer<iINCOperation> ope
                     "] Channel allocation refused with error code:", refusal);
         iObject::invokeMethod(stream, &iINCStream::setState, STATE_DETACHED);
         iObject::invokeMethod(stream, &iINCStream::error, refusal);
-        iObject::invokeMethod(stream, &iINCStream::scheduleReconnect);
+        iObject::invokeMethod(stream, &iINCStream::scheduleReattach);
         return;
     }
 
@@ -291,14 +275,6 @@ void iINCStream::channelReleaseFinished(iSharedDataPointer<iINCOperation> operat
     iINCStream* stream = this;
     iINCOperation* op = operation.data();
 
-    // Remove from pending operations list and release reference
-    std::list<iINCOperation*>::iterator it = std::find(stream->m_pendingOps.begin(), stream->m_pendingOps.end(), op);
-    if (it == stream->m_pendingOps.end())
-        return;
-
-    stream->m_pendingOps.erase(it);
-    op->deref();
-
     // Operation cancelled
     if (iINCOperation::STATE_CANCELLED == op->getState()) {
         return;
@@ -309,7 +285,6 @@ void iINCStream::channelReleaseFinished(iSharedDataPointer<iINCOperation> operat
     ilog_info("[", stream->objectName(), "][", stream->m_channelId, "][", op->sequenceNumber(),
                 "] Stream fully detached");
     stream->m_context->unregisterChannel(stream->m_channelId);
-    stream->m_mode = MODE_NONE;
     stream->m_channelId = 0;
 
     iObject::invokeMethod(stream, &iINCStream::setState, STATE_DETACHED);
@@ -318,34 +293,39 @@ void iINCStream::channelReleaseFinished(iSharedDataPointer<iINCOperation> operat
 void iINCStream::onContextStateChanged(iINCContext::State /*previous*/, iINCContext::State current)
 {
     if (iINCContext::STATE_CONNECTED == current) {
-        scheduleReconnect();
+        scheduleReattach();
         return;  // Not an error state, ignore
     } else if ((iINCContext::STATE_FAILED == current) || (iINCContext::STATE_TERMINATED == current)) {
-        scheduleReconnect();
+        scheduleReattach();
     } else {}
 
-    cleanupPendingOps();
+    cancelChannelOp();
     setState(STATE_DETACHED);
     m_channelId = 0;
 }
 
-void iINCStream::scheduleReconnect()
+void iINCStream::scheduleReattach()
 {
     // Cancel existing timer if any
-    if (m_reconnectTimerId != 0) {
-        killTimer(m_reconnectTimerId);
-        m_reconnectTimerId = 0;
+    if (m_reattachTimerId != 0) {
+        killTimer(m_reattachTimerId);
+        m_reattachTimerId = 0;
     }
 
+    // Only a channel still wanted is reattached, and only while the context still connects
     if (!(m_mode & MODE_READWRITE)
-        || (m_reconnectAttempts >= m_maxReconnectAttempts)
         || (iINCContext::STATE_FAILED == m_context->state())
         || (iINCContext::STATE_TERMINATED == m_context->state())) {
-        ilog_warn("[", objectName(), "] do not need reattach or attempts exceed limit ", m_reconnectAttempts);
         return;
     }
 
-    m_reconnectTimerId = startTimer(m_reconnectIntervalMs, 0, CoarseTimer);
+    const iINCContextConfig& config = m_context->m_config;
+    if (m_reattachAttempts >= config.maxReconnectAttempts()) {
+        ilog_warn("[", objectName(), "] Reattach attempts exceed limit ", m_reattachAttempts);
+        return;
+    }
+
+    m_reattachTimerId = startTimer(config.reconnectIntervalMs(), 0, CoarseTimer);
 }
 
 bool iINCStream::event(iEvent* e)
@@ -354,17 +334,16 @@ bool iINCStream::event(iEvent* e)
         if (e->type() != iEvent::Timer) break;
 
         iTimerEvent* te = static_cast<iTimerEvent*>(e);
-        if (te->timerId() != m_reconnectTimerId) break;
+        if (te->timerId() != m_reattachTimerId) break;
 
-        killTimer(m_reconnectTimerId);
-        m_reconnectTimerId = 0;
-        ++m_reconnectAttempts;
+        killTimer(m_reattachTimerId);
+        m_reattachTimerId = 0;
+        ++m_reattachAttempts;
 
-        // Handle reconnect timer
-        ilog_info("[", objectName(), "] Attempting reattach ", m_reconnectAttempts, " times");
-        // Failed, schedule another reconnect if enabled
+        ilog_info("[", objectName(), "] Attempting reattach ", m_reattachAttempts, " times");
+        // Failed, schedule another reattach if enabled
         if (!attach(m_mode)) {
-            scheduleReconnect();
+            scheduleReattach();
         }
 
         return true;
@@ -373,18 +352,15 @@ bool iINCStream::event(iEvent* e)
     return iObject::event(e);
 }
 
-void iINCStream::cleanupPendingOps()
+void iINCStream::cancelChannelOp()
 {
-    // Cancel all pending operations - this will trigger callbacks
-    // which will automatically remove operations from m_pendingOps
-    // Make a copy of the list since callbacks will modify it
-    while (!m_pendingOps.empty()) {
-        iINCOperation* op = m_pendingOps.back();
-        m_pendingOps.pop_back();
-        op->setFinishedCallback(IX_NULLPTR, IX_NULLPTR);
-        op->cancel();
-        op->deref();
-    }
+    if (!m_channelOp)
+        return;
+
+    iSharedDataPointer<iINCOperation> op;
+    op.swap(m_channelOp);
+    op->setFinishedCallback(IX_NULLPTR, IX_NULLPTR);
+    op->cancel();
 }
 
 void iINCStream::stateChanged(State previous, State current) ISIGNAL(stateChanged, previous, current)

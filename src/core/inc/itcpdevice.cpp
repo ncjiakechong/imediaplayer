@@ -557,7 +557,9 @@ bool iTcpDevice::startEventMonitoring(iEventDispatcher* dispatcher)
         return false;
     }
 
-    m_eventSource->attach(dispatcher ? dispatcher : iEventDispatcher::instance());
+    if (m_eventSource->attach(dispatcher ? dispatcher : iEventDispatcher::instance()) < 0)
+        return false;
+
     ilog_debug("[", peerAddress(), "] EventSource monitoring started");
     return true;
 }

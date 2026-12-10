@@ -6,6 +6,7 @@
 #include <core/thread/imutex.h>
 #include <core/thread/icondition.h>
 #include <core/thread/ithread.h>
+#include "kernel/itimerinfo.h"
 #include <vector>
 #include <chrono>
 
@@ -69,6 +70,30 @@ TEST(TimerRegression, TimerKeepsFiringAfterNestedLoopInsideHandler)
     pumpEventsFor(200);
     timer.stop();
     EXPECT_GE(fired, 3);
+}
+
+// A timer goes behind a long one waiting at the back, before every other, or in between, and the
+// list stays in expiry order, timers expiring together in the order they were set
+TEST(TimerRegression, TimerListKeepsExpiryOrderWhereverATimerGoes)
+{
+    const xint64 msec = 1000LL * 1000LL;
+    iObject owner;
+    iTimerInfoList timers;
+    timers.registerTimer(1, 10000 * msec, PreciseTimer, &owner, 1);
+    timers.registerTimer(2, 50 * msec, PreciseTimer, &owner, 2);
+    timers.registerTimer(3, 50 * msec, PreciseTimer, &owner, 3);
+    timers.registerTimer(4, 1 * msec, PreciseTimer, &owner, 4);
+    timers.registerTimer(5, 100 * msec, PreciseTimer, &owner, 5);
+    // Rounded to the same full second, these two expire together
+    timers.registerTimer(6, 30000 * msec, VeryCoarseTimer, &owner, 6);
+    timers.registerTimer(7, 30000 * msec, VeryCoarseTimer, &owner, 7);
+
+    const xintptr expected[] = { 4, 2, 3, 5, 1, 6, 7 };
+    const std::list<iEventDispatcher::TimerInfo> order = timers.registeredTimers(&owner);
+    ASSERT_EQ(sizeof(expected) / sizeof(expected[0]), order.size());
+    size_t index = 0;
+    for (std::list<iEventDispatcher::TimerInfo>::const_iterator it = order.begin(); it != order.end(); ++it, ++index)
+        EXPECT_EQ(expected[index], it->userdata) << "at " << index;
 }
 
 class ITimerTest : public ::testing::Test {

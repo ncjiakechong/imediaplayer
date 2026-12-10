@@ -60,26 +60,31 @@ xint64 iTimerInfoList::updateCurrentTime()
 }
 
 /*
-  insert timer info into list
+  Inserts a timer after every timer expiring no later than it, so that timers expiring
+  together fire in the order they were set.
 */
-std::list<iTimerInfoList::TimerInfo>::iterator iTimerInfoList::timerInsert(const TimerInfo& ti)
+iTimerInfoList::TimerContainer::iterator iTimerInfoList::timerInsert(const TimerInfo& ti)
 {
-    if (m_timers.empty() || ti.timeout >= m_timers.back().timeout) {
-        m_timers.push_back(ti);
-        return --m_timers.end();
+    // Most timers go next to one end: one set now for a usual interval after the others, one due
+    // at once before them. A long timer waiting at the back, or one already due at the front, would
+    // turn a search from the other end into a walk over every timer, so the place is looked for
+    // from both ends at once: those before front expire no later than ti, those from back on later.
+    TimerContainer::iterator front = m_timers.begin();
+    TimerContainer::iterator back = m_timers.end();
+    while (front != back) {
+        if (ti.timeout < front->timeout)
+            return m_timers.insert(front, ti);
+        ++front;
+        if (front == back)
+            break;
+
+        TimerContainer::iterator last = back;
+        --last;
+        if (!(ti.timeout < last->timeout))
+            return m_timers.insert(back, ti);
+        back = last;
     }
-
-    TimerContainer::iterator insert_it = m_timers.begin();
-    while (insert_it != m_timers.end()) {
-        if (ti.timeout < insert_it->timeout) {
-            return m_timers.insert(insert_it, ti);
-        }
-
-        ++insert_it;
-    }
-
-    m_timers.push_back(ti);
-    return --m_timers.end();
+    return m_timers.insert(back, ti);
 }
 
 static void calculateCoarseTimerTimeout(iTimerInfoList::TimerInfo &t, xint64 currentTime)

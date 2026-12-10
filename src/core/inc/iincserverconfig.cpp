@@ -44,6 +44,10 @@ iINCServerConfig::iINCServerConfig()
     , m_highPriority(false)
     , m_niceLevel(-11)
     , m_enableIOThread(true)
+    , m_ioThreadPoolSize(1)
+    , m_clusterThreads(1)
+    , m_clusterSpawnThreshold(64)
+    , m_ioThreadIdleTimeoutMs(0)
 {
 }
 
@@ -54,7 +58,7 @@ void iINCServerConfig::load(const iString& configFile)
     // Supported fields: listenAddress, systemInstance, versionPolicy, protocolVersion*,
     // maxConnections*, maxPendingConnections*, trustedClients, per-connection quotas,
     // sharedMemory settings, maxMessageSize, encryptionRequirement, handshakeTimeout,
-    // clientTimeout, priority settings, enableIOThread
+    // clientTimeout, priority settings, enableIOThread and the IO thread pool
     // TODO: Add JSON/INI/YAML parser to load configuration from file
     if (!configFile.isEmpty()) {
         ilog_warn(ILOG_TAG, "Config file specified but parsing not implemented:", configFile);
@@ -89,6 +93,10 @@ iString iINCServerConfig::dump() const
     result += iString::asprintf("High Priority: %s\n", m_highPriority ? "true" : "false");
     result += iString::asprintf("Nice Level: %d\n", m_niceLevel);
     result += iString::asprintf("Enable IO Thread: %s\n", m_enableIOThread ? "true" : "false");
+    result += iString::asprintf("IO Thread Pool Size: %d\n", m_ioThreadPoolSize);
+    result += iString::asprintf("Cluster Threads: %d\n", m_clusterThreads);
+    result += iString::asprintf("Cluster Spawn Threshold: %d\n", m_clusterSpawnThreshold);
+    result += iString::asprintf("IO Thread Idle Timeout: %d ms\n", m_ioThreadIdleTimeoutMs);
 
     return result;
 }

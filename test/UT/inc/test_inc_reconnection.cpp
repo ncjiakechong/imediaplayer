@@ -3,6 +3,13 @@
  * @brief Unit tests for INC reconnection logic
  */
 
+#include <cstring>
+#include <vector>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <gtest/gtest.h>
 #include <core/inc/iincserver.h>
 #include <core/inc/iinccontext.h>
@@ -60,6 +67,8 @@ public:
     bool streamAttached = false;
     bool streamDetached = false;
     bool streamAttaching = false;
+    int disconnects = 0;
+    std::vector<iINCStream::State> streamStates;
     iMutex mutex;
     iCondition condition;
 
@@ -81,8 +90,41 @@ public:
         streamAttached = (curr == iINCStream::STATE_ATTACHED);
         streamDetached = (curr == iINCStream::STATE_DETACHED);
         streamAttaching = (curr == iINCStream::STATE_ATTACHING);
+        streamStates.push_back(curr);
         condition.broadcast();
     }
+
+    void onDisconnected()
+    {
+        iScopedLock<iMutex> lock(mutex);
+        ++disconnects;
+        condition.broadcast();
+    }
+};
+
+/// A port whose connections wait unanswered in the listen backlog, so every attempt ends at the connect timeout
+class SilentListener
+{
+public:
+    explicit SilentListener(xuint16 port) : m_fd(::socket(AF_INET, SOCK_STREAM, 0)), m_listening(false)
+    {
+        int one = 1;
+        ::setsockopt(m_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        m_listening = (m_fd >= 0) && (0 == ::bind(m_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)))
+                      && (0 == ::listen(m_fd, 16));
+    }
+    ~SilentListener() { if (m_fd >= 0) ::close(m_fd); }
+
+    bool listening() const { return m_listening; }
+
+private:
+    int m_fd;
+    bool m_listening;
 };
 
 class INCReconnectionTest : public ::testing::Test
@@ -369,4 +411,236 @@ TEST_F(INCReconnectionTest, StreamReconnectionFailure)
     delete stream;
     delete context;
     delete helper;
+}
+
+TEST_F(INCReconnectionTest, StreamDetachReportsDetaching)
+{
+    TestEchoServer* server = new TestEchoServer();
+    ASSERT_EQ(server->listenOn(iString("tcp://127.0.0.1:9095")), 0);
+
+    iINCContext* context = new iINCContext(iString("TestClient"));
+    ReconnectionHelper* helper = new ReconnectionHelper();
+    iObject::connect(context, &iINCContext::stateChanged, helper, &ReconnectionHelper::onStateChanged);
+    context->connectTo(iString("tcp://127.0.0.1:9095"));
+    waitForState(helper, iINCContext::STATE_CONNECTED, 2000);
+
+    iINCStream* stream = new iINCStream(iString("TestStream"), context);
+    iObject::connect(stream, &iINCStream::stateChanged, helper, &ReconnectionHelper::onStreamStateChanged);
+    EXPECT_TRUE(stream->attach(iINCChannel::MODE_WRITE));
+    waitForStreamState(helper, iINCStream::STATE_ATTACHED, 2000);
+    {
+        iScopedLock<iMutex> lock(helper->mutex);
+        EXPECT_TRUE(helper->streamAttached);
+        helper->streamStates.clear();
+    }
+
+    // Until the server confirms the release; a stream the user detaches is no channel to reattach
+    stream->detach();
+    EXPECT_EQ(iINCStream::STATE_DETACHING, stream->state());
+    waitForStreamState(helper, iINCStream::STATE_DETACHED, 2000);
+    {
+        iScopedLock<iMutex> lock(helper->mutex);
+        EXPECT_EQ((std::vector<iINCStream::State>{iINCStream::STATE_DETACHING, iINCStream::STATE_DETACHED}),
+                  helper->streamStates);
+    }
+
+    delete stream;
+    delete context;
+    delete helper;
+    delete server;
+}
+
+TEST_F(INCReconnectionTest, StreamDetachWhileAttachingReportsDetached)
+{
+    TestEchoServer* server = new TestEchoServer();
+    ASSERT_EQ(server->listenOn(iString("tcp://127.0.0.1:9098")), 0);
+
+    iINCContext* context = new iINCContext(iString("TestClient"));
+    ReconnectionHelper* helper = new ReconnectionHelper();
+    iObject::connect(context, &iINCContext::stateChanged, helper, &ReconnectionHelper::onStateChanged);
+    context->connectTo(iString("tcp://127.0.0.1:9098"));
+    waitForState(helper, iINCContext::STATE_CONNECTED, 2000);
+
+    iINCStream* stream = new iINCStream(iString("TestStream"), context);
+    iObject::connect(stream, &iINCStream::stateChanged, helper, &ReconnectionHelper::onStreamStateChanged);
+    EXPECT_TRUE(stream->attach(iINCChannel::MODE_WRITE));
+    stream->detach();
+    EXPECT_EQ(iINCStream::STATE_DETACHED, stream->state());
+
+    // The allocation the server still answers changes nothing
+    waitForStreamState(helper, iINCStream::STATE_ATTACHED, 500);
+    EXPECT_EQ(iINCStream::STATE_DETACHED, stream->state());
+    {
+        iScopedLock<iMutex> lock(helper->mutex);
+        EXPECT_EQ((std::vector<iINCStream::State>{iINCStream::STATE_ATTACHING, iINCStream::STATE_DETACHED}),
+                  helper->streamStates);
+    }
+
+    delete stream;
+    delete context;
+    delete helper;
+    delete server;
+}
+
+TEST_F(INCReconnectionTest, DetachedStreamStaysDetachedAcrossReconnection)
+{
+    TestEchoServer* server = new TestEchoServer();
+    ASSERT_EQ(server->listenOn(iString("tcp://127.0.0.1:9099")), 0);
+
+    iINCContext* context = new iINCContext(iString("TestClient"));
+    iINCContextConfig ctxConfig;
+    ctxConfig.setAutoReconnect(true);
+    ctxConfig.setReconnectIntervalMs(100);
+    ctxConfig.setMaxReconnectIntervalMs(200);
+    ctxConfig.setMaxReconnectAttempts(20);
+    context->setConfig(ctxConfig);
+
+    ReconnectionHelper* helper = new ReconnectionHelper();
+    iObject::connect(context, &iINCContext::stateChanged, helper, &ReconnectionHelper::onStateChanged);
+    context->connectTo(iString("tcp://127.0.0.1:9099"));
+    waitForState(helper, iINCContext::STATE_CONNECTED, 2000);
+
+    // Detached before the server allocated the channel, so no release is confirmed either
+    iINCStream* stream = new iINCStream(iString("TestStream"), context);
+    iObject::connect(stream, &iINCStream::stateChanged, helper, &ReconnectionHelper::onStreamStateChanged);
+    EXPECT_TRUE(stream->attach(iINCChannel::MODE_WRITE));
+    stream->detach();
+    {
+        iScopedLock<iMutex> lock(helper->mutex);
+        helper->streamStates.clear();
+    }
+
+    server->close();
+    delete server;
+    waitForState(helper, iINCContext::STATE_CONNECTING, 2000);
+    server = new TestEchoServer();
+    EXPECT_EQ(server->listenOn(iString("tcp://127.0.0.1:9099")), 0);
+    waitForState(helper, iINCContext::STATE_CONNECTED, 5000);
+    {
+        iScopedLock<iMutex> lock(helper->mutex);
+        EXPECT_TRUE(helper->connected);
+    }
+
+    // A reattach would start one reattach interval after the context connected again
+    waitForStreamState(helper, iINCStream::STATE_ATTACHED, 1000);
+    EXPECT_EQ(iINCStream::STATE_DETACHED, stream->state());
+    {
+        iScopedLock<iMutex> lock(helper->mutex);
+        EXPECT_TRUE(helper->streamStates.empty());
+    }
+
+    delete stream;
+    delete context;
+    delete helper;
+    delete server;
+}
+
+TEST_F(INCReconnectionTest, ConfigChangeWaitsForTheConnectionToEnd)
+{
+    TestEchoServer* server = new TestEchoServer();
+    ASSERT_EQ(server->listenOn(iString("tcp://127.0.0.1:9097")), 0);
+
+    iINCContext* context = new iINCContext(iString("TestClient"));
+    iINCContextConfig ctxConfig;
+    ctxConfig.setAutoReconnect(true);
+    ctxConfig.setReconnectIntervalMs(100);
+    ctxConfig.setMaxReconnectIntervalMs(200);
+    ctxConfig.setMaxReconnectAttempts(20);
+    context->setConfig(ctxConfig);
+
+    ReconnectionHelper* helper = new ReconnectionHelper();
+    iObject::connect(context, &iINCContext::stateChanged, helper, &ReconnectionHelper::onStateChanged);
+    context->connectTo(iString("tcp://127.0.0.1:9097"));
+    waitForState(helper, iINCContext::STATE_CONNECTED, 2000);
+
+    // The IO thread reads the configuration while the connection lives, so this one is ignored
+    iINCContextConfig noRetry = ctxConfig;
+    noRetry.setAutoReconnect(false);
+    context->setConfig(noRetry);
+
+    server->close();
+    delete server;
+
+    // Still retrying, as the configuration it connected with says
+    waitForState(helper, iINCContext::STATE_CONNECTING, 2000);
+    EXPECT_EQ(iINCContext::STATE_CONNECTING, context->state());
+
+    delete context;
+    delete helper;
+}
+
+TEST_F(INCReconnectionTest, ConnectToStartsRetriesAfresh)
+{
+    SilentListener listener(9096);
+    ASSERT_TRUE(listener.listening());
+
+    iINCContext* context = new iINCContext(iString("TestClient"));
+    iINCContextConfig ctxConfig;
+    ctxConfig.setAutoReconnect(true);
+    ctxConfig.setReconnectIntervalMs(10);
+    ctxConfig.setMaxReconnectIntervalMs(20);
+    ctxConfig.setMaxReconnectAttempts(1);
+    ctxConfig.setConnectTimeoutMs(100);
+    context->setConfig(ctxConfig);
+
+    ReconnectionHelper* helper = new ReconnectionHelper();
+    iObject::connect(context, &iINCContext::stateChanged, helper, &ReconnectionHelper::onStateChanged);
+    iObject::connect(context, &iINCContext::disconnected, helper, &ReconnectionHelper::onDisconnected);
+
+    // Nothing answers, so the attempt and its one retry both run into the connect timeout
+    context->connectTo(iString("tcp://127.0.0.1:9096"));
+    waitForState(helper, iINCContext::STATE_FAILED, 5000);
+    {
+        iScopedLock<iMutex> lock(helper->mutex);
+        EXPECT_TRUE(helper->failed);
+        EXPECT_EQ(2, helper->disconnects);
+        helper->disconnects = 0;
+    }
+
+    // The retries used up before do not count against the new call
+    context->connectTo(iString("tcp://127.0.0.1:9096"));
+    waitForState(helper, iINCContext::STATE_FAILED, 5000);
+    {
+        iScopedLock<iMutex> lock(helper->mutex);
+        EXPECT_TRUE(helper->failed);
+        EXPECT_EQ(2, helper->disconnects);
+    }
+
+    delete context;
+    delete helper;
+}
+
+TEST_F(INCReconnectionTest, CloseIsFinalWithRetriesLeft)
+{
+    TestEchoServer* server = new TestEchoServer();
+    ASSERT_EQ(server->listenOn(iString("tcp://127.0.0.1:9100")), 0);
+
+    iINCContext* context = new iINCContext(iString("TestClient"));
+    iINCContextConfig ctxConfig;
+    ctxConfig.setAutoReconnect(true);
+    ctxConfig.setMaxReconnectAttempts(20);
+    context->setConfig(ctxConfig);
+
+    ReconnectionHelper* helper = new ReconnectionHelper();
+    iObject::connect(context, &iINCContext::stateChanged, helper, &ReconnectionHelper::onStateChanged);
+    context->connectTo(iString("tcp://127.0.0.1:9100"));
+    waitForState(helper, iINCContext::STATE_CONNECTED, 2000);
+    ASSERT_EQ(iINCContext::STATE_CONNECTED, context->state());
+
+    // Retries are left, yet nothing follows a close
+    context->close();
+    EXPECT_EQ(iINCContext::STATE_TERMINATED, context->state());
+    {
+        iScopedLock<iMutex> lock(helper->mutex);
+        EXPECT_TRUE(helper->disconnected);
+    }
+
+    // Nor does a configuration allowing more retries change that; only connectTo() starts over
+    ctxConfig.setMaxReconnectAttempts(40);
+    context->setConfig(ctxConfig);
+    EXPECT_EQ(iINCContext::STATE_TERMINATED, context->state());
+
+    delete context;
+    delete helper;
+    delete server;
 }

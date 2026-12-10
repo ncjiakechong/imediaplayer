@@ -15,8 +15,8 @@
 #include <core/inc/iincerror.h>
 #include <core/kernel/ieventsource.h>
 #include <core/kernel/ieventdispatcher.h>
-#include <core/utils/ivarlengtharray.h>
 #include <core/utils/ialgorithms.h>
+#include <core/utils/ivarlengtharray.h>
 #include <core/io/ilog.h>
 #include <core/io/iurl.h>
 
@@ -25,6 +25,8 @@
 #include "inc/iincmetrics.h"
 #include "inc/iinchandshake.h"
 #include "inc/iincadmission.h"
+#include "inc/iincsupervisor.h"
+#include "inc/iincthreadpool.h"
 #include "inc/itcpdevice.h"
 #include "inc/iunixdevice.h"
 
@@ -46,17 +48,24 @@ static iMemPool* createSharedPool(const char* name, const char* prefix, xuint16 
     return IX_NULLPTR;
 }
 
+/// The number of the next listening session; 0 stands for none
+static xuint32 nextSession(xuint32 session)
+{
+    return (session + 1) ? (session + 1) : 1;
+}
+
 iINCServer::iINCServer(const iStringView& name, iObject *parent)
     : iObject(iString(name), parent)
-    , m_listening(false)
-    , m_listenSession(0)
-    , m_engine(IX_NULLPTR)
-    , m_ioThread(IX_NULLPTR)
-    , m_supervisor(IX_NULLPTR)
-    , m_nextChannelId(0)
+    , m_state(STATE_NOT_LISTENING)
+    , m_listenSession(1)
+    , m_liveListeners(0)
+    , m_engine(new iINCEngine(this))
+    , m_pool(IX_NULLPTR)
+    , m_idCounter(0)
 {
-    // Create and initialize engine
-    m_engine = new iINCEngine(this);
+    // The public header cannot see the private one that lists the events
+    IX_COMPILER_VERIFY(EVENT_KINDS == iINCSupervisor::EVENT_COUNT);
+
     if (!m_engine->initialize()) {
         ilog_error("[", objectName(), "] Failed to initialize engine");
     }
@@ -66,17 +75,14 @@ iINCServer::~iINCServer()
 {
     close();
 
-    if (m_engine) {
-        m_engine->shutdown();
-        delete m_engine;
-        m_engine = IX_NULLPTR;
-    }
+    m_engine->shutdown();
+    delete m_engine;
 }
 
 void iINCServer::setConfig(const iINCServerConfig& config)
 {
-    if (m_listening) {
-        ilog_warn("[", objectName(), "] Configuration ignored while listening; close() first");
+    if (STATE_NOT_LISTENING != m_state) {
+        ilog_warn("[", objectName(), "] Configuration ignored while listening; set it before listenOn() or after close()");
         return;
     }
 
@@ -85,8 +91,14 @@ void iINCServer::setConfig(const iINCServerConfig& config)
 
 int iINCServer::listenOn(const iStringView& url)
 {
-    if (m_listening) {
+    if (STATE_LISTENING == m_state) {
         ilog_warn("[", objectName(), "] Already listening");
+        return INC_ERROR_INVALID_STATE;
+    }
+
+    if (STATE_CLOSING == m_state) {
+        // The close() still running would tear down what the server holds, the next session included
+        ilog_warn("[", objectName(), "] Still closing; listen again once close() returned");
         return INC_ERROR_INVALID_STATE;
     }
 
@@ -106,14 +118,7 @@ int iINCServer::listenOn(const iStringView& url)
         }
     }
 
-    // Start IO thread before creating devices (so moveToThread works immediately)
-    if (m_config.enableIOThread()) {
-        m_ioThread = new iThread();
-        m_ioThread->setObjectName("iINCServer.IOThread-" + objectName());
-        m_ioThread->start(m_config.highPriority() ? iThread::HighestPriority : iThread::InheritPriority);
-    }
-
-    // Create listening devices for each URL and connect signals
+    // Create listening devices for each URL
     iString urlStr = url.toString();
     IX_ASSERT(m_listenDevices.empty());
     std::list<iString> urls = urlStr.split(iString(";"), iShell::SkipEmptyParts);
@@ -127,8 +132,6 @@ int iINCServer::listenOn(const iStringView& url)
         // A datagram peer that does not open with a handshake is dropped before it costs a connection
         device->setHandshakeRequired(true);
         m_listenDevices.push_back(device);
-        iObject::connect(device, &iINCDevice::customer, this, &iINCServer::handleCustomer, iShell::DirectConnection);
-        iObject::connect(device, &iINCDevice::newConnection, this, &iINCServer::handleNewConnection, iShell::DirectConnection);
         ilog_info("[", objectName(), "] Listening on ", singleUrl);
     }
 
@@ -138,139 +141,136 @@ int iINCServer::listenOn(const iStringView& url)
         return INC_ERROR_INVALID_ARGS;
     }
 
-    // The supervisor knows every listener before the first accept, and shares the IO thread with the connections
-    m_supervisor = new iINCSupervisor(objectName(), ++m_listenSession, iINCAdmission::limitsOf(m_config), m_listenDevices);
-    iObject::connect(m_supervisor, &iINCSupervisor::handshakeExpired, this, &iINCServer::expireHandshake, iShell::DirectConnection);
-    iObject::connect(m_supervisor, &iINCSupervisor::livenessCheckDue, this, &iINCServer::checkLiveness, iShell::DirectConnection);
-    // close() belongs to the owner thread
-    iObject::connect(m_supervisor, &iINCSupervisor::listenersLost, this, &iINCServer::handleListenersLost, iShell::QueuedConnection);
-    if (m_ioThread && m_config.enableIOThread())
-        m_supervisor->moveToThread(m_ioThread);
+    // The pool runs the IO threads, a supervisor on each serving the connections there; close() belongs
+    // to the owner thread. The threads accepting connections are the pool's primaries, one per
+    // listener while there are enough of them; they share a ledger and count per source on their own.
+    const bool threaded = m_config.enableIOThread();
+    const int size = threaded ? std::max(m_config.ioThreadPoolSize(), 1) : 1;
+    const int primaries = std::max(std::min(size, static_cast<int>(m_listenDevices.size())), 1);
+    m_pool = new iINCThreadPool(objectName(), "iINCServer.IOThread-" + objectName(), size, threaded, m_config.highPriority(),
+                                m_config.ioThreadIdleTimeoutMs(), &iINCSupervisor::createMember, &iINCSupervisor::memberIdle);
+    m_liveListeners = static_cast<int>(m_listenDevices.size());
+    for (int i = 0; i < EVENT_KINDS; ++i)
+        m_events[i] = 0;
 
-    // Start monitoring only now, so no connection arrives before its signals are connected
+    iINCAdmission::Ledger* ledger = new iINCAdmission::Ledger(iINCAdmission::limitsOf(m_config), primaries);
+    ledger->setGateHandler(&iINCSupervisor::onPendingGate, m_pool);
+    iVarLengthArray<iObject*, 8> supervisors;
+    for (int i = 0; i < primaries; ++i)
+        supervisors.append(new iINCSupervisor(this, m_listenSession, m_pool, i, ledger));
+
+    // Listeners outnumbering the threads share them round robin; a datagram listener's peers share its
+    // socket, so they stay on its thread
+    const int clusterThreads = std::max(m_config.clusterThreads(), 1);
     for (size_t i = 0; i < m_listenDevices.size(); ++i) {
-        iINCDevice* device = m_listenDevices[i];
-        if (m_ioThread && m_config.enableIOThread()) {
-            device->moveToThread(m_ioThread);
-            invokeMethod(device, &iINCDevice::startEventMonitoring, static_cast<iEventDispatcher*>(IX_NULLPTR));
-        } else {
-            device->startEventMonitoring(iEventDispatcher::instance());
-        }
+        iINCDevice* listener = m_listenDevices[i];
+        static_cast<iINCSupervisor*>(supervisors[static_cast<int>(i) % primaries])->addListener(
+            listener, listener->isDatagram() ? 1 : clusterThreads, m_config.clusterSpawnThreshold());
     }
 
-    m_listening = true;
+    if (!m_pool->start(supervisors.constData(), primaries)) {
+        ilog_error("[", objectName(), "] No IO thread for the listeners");
+        close();
+        return INC_ERROR_RESOURCE_UNAVAILABLE;
+    }
+
+    // Each supervisor starts its listeners on its own thread, so no connection arrives before it is in place
+    for (size_t i = 0; threaded && (i < m_listenDevices.size()); ++i)
+        m_listenDevices[i]->moveToThread(m_pool->thread(static_cast<int>(i) % primaries));
+    for (int i = 0; i < primaries; ++i)
+        invokeMethod(static_cast<iINCSupervisor*>(supervisors[i]), &iINCSupervisor::startListening);
+
+    m_state = STATE_LISTENING;
     return INC_OK;
 }
 
 void iINCServer::close()
 {
-    if (!m_listening && !m_ioThread && !m_globalPool) {
+    // A handler called below may call it again; the outer call finishes the job
+    if (STATE_CLOSING == m_state)
         return;
-    }
 
-    // Stop IO thread if it was started
-    if (IX_NULLPTR != m_ioThread) {
-        ilog_debug("[", objectName(), "] Stopping IO thread...");
-        m_ioThread->exit();
-        m_ioThread->wait();
-        delete m_ioThread;
-        m_ioThread = IX_NULLPTR;
-    }
+    if ((STATE_NOT_LISTENING == m_state) && !m_pool && !m_globalPool)
+        return;
 
-    if (m_supervisor) {
-        if (m_supervisor->thread() == iThread::currentThread()) {
-            // Without an IO thread close() may be reached from inside one of its calls, so it only goes quiet now
-            m_supervisor->shutdown();
-            m_supervisor->deleteLater();
-        } else {
-            // Adopted from the finished IO thread, whose dispatcher kept the timer ids; the destructor returns them
-            m_supervisor->moveToThread(iThread::currentThread());
-            delete m_supervisor;
+    // What the session still has on its way to this thread is stale from here on, also where a
+    // handler called below runs an event loop
+    m_state = STATE_CLOSING;
+    m_listenSession = nextSession(m_listenSession);
+    iINCThreadPool* pool = m_pool;
+    iThread* current = iThread::currentThread();
+    if (pool) {
+        ilog_debug("[", objectName(), "] Stopping IO threads...");
+        // Handlers on the IO threads still find the pool until their threads have ended
+        pool->stop();
+        m_pool = IX_NULLPTR;
+
+        // Every IO thread has ended, so what they served belongs to this thread now. No supervisor
+        // accepts, takes over a connection or counts anything from here on, even where a handler
+        // called below runs an event loop that delivers what was still posted to them.
+        for (int i = 0; i < pool->size(); ++i) {
+            if (iINCSupervisor* supervisor = static_cast<iINCSupervisor*>(pool->worker(i)))
+                supervisor->shutdown();
         }
-        m_supervisor = IX_NULLPTR;
-    }
 
-    // Now delete all connections - IO thread has stopped
-    while (!m_connections.empty()) {
-        ConnectionMap::iterator it = m_connections.begin();
-        iINCConnection* conn = it->second;
-        m_connections.erase(it);
+        for (int i = 0; i < pool->size(); ++i) {
+            iINCSupervisor* supervisor = static_cast<iINCSupervisor*>(pool->worker(i));
+            if (!supervisor)
+                continue;
 
-        onConnectionClosed(conn);
-        iObject::disconnect(conn, IX_NULLPTR, this, IX_NULLPTR);
-        conn->moveToThread(iThread::currentThread());
-        // Nothing is left to wait for the client here; the kernel still delivers the BYEBYE after the close
-        conn->sendByebye(INC_ERROR_DISCONNECTED);
-        conn->close();
-        conn->clearChannels();
-        conn->deleteLater();
+            while (iINCConnection* conn = supervisor->takeConnection()) {
+                conn->m_supervisor = IX_NULLPTR;
+                onConnectionClosed(conn);
+                iObject::disconnect(conn, IX_NULLPTR, this, IX_NULLPTR);
+                conn->moveToThread(current);
+                // Nothing is left to wait for an answer here; the kernel still delivers the notice after the close
+                conn->byebye(INC_ERROR_DISCONNECTED, false);
+                conn->clearChannels();
+                conn->deleteLater();
+            }
+        }
     }
 
     // Close listening devices
     for (size_t i = 0; i < m_listenDevices.size(); ++i) {
-        iObject::disconnect(m_listenDevices[i], IX_NULLPTR, this, IX_NULLPTR);
-        m_listenDevices[i]->moveToThread(iThread::currentThread());
+        m_listenDevices[i]->moveToThread(current);
         m_listenDevices[i]->close();
         m_listenDevices[i]->deleteLater();
     }
     m_listenDevices.clear();
 
+    if (pool) {
+        // Without IO threads close() may be reached from inside a supervisor, which still finds the pool on its way out
+        if (pool->usesThreads())
+            delete pool;
+        else
+            pool->deleteLater();
+    }
+
     m_globalPool.reset();
-    m_listening = false;
+    m_state = STATE_NOT_LISTENING;
     ilog_info("[", objectName(), "] Server closed");
 }
 
-struct __Action
+iThread* iINCServer::ioThread() const
 {
-    enum Kind { BROADCAST, METRICS };
-    Kind kind;
-    iString eventName;
-    xuint16 version;
-    iByteArray data;
-    bool perConnection;
-    iString metrics;
-};
+    return (m_pool && m_pool->usesThreads()) ? m_pool->thread(0) : IX_NULLPTR;
+}
 
 void iINCServer::broadcastEvent(const iStringView& eventName, xuint16 version, const iByteArray& data)
 {
-    if (m_listenDevices.empty()) {
+    iINCThreadPool* pool = m_pool;
+    if (!pool)
         return;
+
+    // Each IO thread sends it to the subscribers among its own connections
+    const iString name = eventName.toString();
+    for (int i = 0; i < pool->size(); ++i) {
+        if (iINCSupervisor* supervisor = static_cast<iINCSupervisor*>(pool->acquire(i))) {
+            invokeMethod(supervisor, &iINCSupervisor::deliverEvent, name, version, data);
+            pool->release(i);
+        }
     }
-
-    __Action* action = new __Action;
-    action->kind = __Action::BROADCAST;
-    action->eventName = eventName.toString();
-    action->version = version;
-    action->data = data;
-
-    // Dispatch to IO thread via any listen device (all share the same IO thread).
-    // handleCustomer runs via DirectConnection on the device's thread.
-    IEMIT invokeMethod(m_listenDevices[0], &iINCDevice::customer, reinterpret_cast<xintptr>(action));
-}
-
-void iINCServer::handleCustomer(xintptr action)
-{
-    __Action* evt = reinterpret_cast<__Action*>(action);
-    if (__Action::METRICS == evt->kind) {
-        // The blocked caller owns the request.
-        evt->metrics = collectMetrics(evt->perConnection);
-        return;
-    }
-
-    // A failed send closes its connection, which erases it from m_connections.
-    iVarLengthArray<xuint32, 16> subscribers;
-    for (ConnectionMap::const_iterator it = m_connections.begin(); it != m_connections.end(); ++it) {
-        if (!it->second->isClosing() && it->second->isSubscribed(evt->eventName))
-            subscribers.append(it->first);
-    }
-
-    for (int i = 0; i < subscribers.size(); ++i) {
-        ConnectionMap::iterator it = m_connections.find(subscribers[i]);
-        if (it != m_connections.end())
-            it->second->sendEvent(evt->eventName, evt->version, evt->data);
-    }
-
-    delete evt;
 }
 
 bool iINCServer::handleSubscribe(iINCConnection* conn, const iString& pattern)
@@ -281,22 +281,18 @@ bool iINCServer::handleSubscribe(iINCConnection* conn, const iString& pattern)
     return true;
 }
 
-void iINCServer::handleNewConnection(iINCDevice* incDevice)
+xuint32 iINCServer::nextId()
 {
-    if (!incDevice) {
-        return;
-    }
+    // 0 stands for none, and registerChannel() refuses it, so skip it on wrap-around
+    const xuint32 id = ++m_idCounter;
+    return id ? id : ++m_idCounter;
+}
 
-    // Admission counts the connection as pending until its handshake completes
-    xuint32 connId = ++m_nextChannelId;
-    if (!m_supervisor || !m_supervisor->admit(connId, incDevice)) {
-        incDevice->close();
-        incDevice->deleteLater();
-        return;
-    }
-
+void iINCServer::attachConnection(iINCSupervisor* supervisor, iINCDevice* incDevice, xuint32 connId)
+{
     // Create connection object (it will create protocol internally)
     iINCConnection* conn = new iINCConnection(incDevice, connId);
+    conn->m_supervisor = supervisor;
     // sendBinaryData() is called from any thread, so channels are checked where the table lives
     conn->filterOutgoingFrames(true);
 
@@ -323,96 +319,48 @@ void iINCServer::handleNewConnection(iINCDevice* incDevice)
     iEventDispatcher* dispatcher = iEventDispatcher::instance();
     if (!dispatcher || !incDevice->startEventMonitoring(dispatcher)) {
         ilog_error("[", objectName(), "] Failed to start event monitoring for client device");
-        m_supervisor->release(connId);
+        supervisor->forget(connId);
+        conn->m_supervisor = IX_NULLPTR;
         conn->deleteLater();  // Will also delete protocol and device
         return;
     }
 
-    // Store connection
-    m_connections[connId] = conn;
-
-    IEMIT invokeMethod(this, &iINCServer::clientConnected, conn);
+    supervisor->insert(conn);
+    invokeMethod(this, &iINCServer::notifyClientConnected, supervisor->session(), conn);
     ilog_debug("[", objectName(), "] New client connected, ID:", connId, " from [", incDevice->peerAddress(), "]");
 }
 
-void iINCServer::handleListenersLost(xuint32 session, xint32 errorCode)
+void iINCServer::onListenerRetired(xuint32 session, xint32 errorCode)
 {
-    if (!m_listening || (session != m_listenSession)) return;
+    if (!isCurrentSession(session)) return;
+
+    if (--m_liveListeners > 0) {
+        ilog_warn("[", objectName(), "] ", m_liveListeners, " listener(s) left");
+        return;
+    }
 
     ilog_error("[", objectName(), "] Closing server: every listener failed, last error ", errorCode);
     iINCServer::close();
 }
 
-void iINCServer::expireHandshake(xuint32 connId)
-{
-    ConnectionMap::iterator it = m_connections.find(connId);
-    if ((it == m_connections.end()) || it->second->isClosing())
-        return;
-
-    iINCConnection* conn = it->second;
-    m_supervisor->record(iINCSupervisor::EVENT_HANDSHAKE_TIMEOUT, conn);
-    conn->byebye(INC_ERROR_TIMEOUT);
-}
-
-namespace {
-struct LivenessFinding
-{
-    xuint32 connId;
-    iINCAdmission::Liveness liveness;
-};
-}
-
-void iINCServer::checkLiveness()
-{
-    // Acting on a connection may close it and edit the table, so every connection is rated first
-    iVarLengthArray<LivenessFinding, 16> findings;
-    for (ConnectionMap::const_iterator it = m_connections.begin(); it != m_connections.end(); ++it) {
-        const iINCConnection* conn = it->second;
-        if (conn->isClosing())
-            continue;
-
-        const iINCProtocol* protocol = conn->m_protocol;
-        LivenessFinding finding;
-        finding.connId = it->first;
-        finding.liveness = m_supervisor->checkLiveness(conn, protocol->metrics().messagesReceived(), protocol->writeBlockedSince());
-        if (iINCAdmission::LIVE != finding.liveness)
-            findings.append(finding);
-    }
-
-    for (int i = 0; i < findings.size(); ++i) {
-        ConnectionMap::iterator it = m_connections.find(findings[i].connId);
-        if (it == m_connections.end())
-            continue;
-
-        iINCConnection* conn = it->second;
-        switch (findings[i].liveness) {
-        case iINCAdmission::PROBE:
-            // Liveness counts whatever traffic the probe brings back, so nothing waits for its PONG
-            conn->m_protocol->forwardMessage(iINCMessage(INC_MSG_PING, conn->connectionId(), conn->m_protocol->nextSequence()));
-            break;
-        case iINCAdmission::DEAD:
-            conn->byebye(INC_ERROR_TIMEOUT);
-            break;
-        default:
-            // Nothing reaches a peer that stopped reading, not even a BYEBYE
-            conn->close();
-            break;
-        }
-    }
-}
-
 iINCConnection* iINCServer::connection(xuint32 connId) const
 {
-    // The IO thread creates and destroys connections; anywhere else the pointer could dangle.
-    if (iThread::currentThread() != (m_ioThread ? m_ioThread : thread())) {
-        ilog_warn("[", objectName(), "] connection() called outside the IO thread");
+    // An IO thread creates and destroys its connections; anywhere else the pointer could dangle.
+    iINCSupervisor* supervisor = m_pool ? static_cast<iINCSupervisor*>(m_pool->currentWorker()) : IX_NULLPTR;
+    if (!supervisor) {
+        if (m_pool)
+            ilog_warn("[", objectName(), "] connection() called outside the IO threads");
         return IX_NULLPTR;
     }
 
-    ConnectionMap::const_iterator it = m_connections.find(connId);
-    return (it != m_connections.end()) ? it->second : IX_NULLPTR;
+    return supervisor->connection(connId);
 }
 
+/// Deletes a connection on its own thread once the owner thread is done with its disconnection
+/// @details Runs where the last reference to the notice goes, usually on the owner thread. A thread found
+///          running has not been asked to end yet, so it deletes the connection, if need be on its way out.
+///          Only the owner thread asks IO threads to end: close() waits for them, and the timer that retires
+///          an idle one runs after this notice, which was posted before the thread went idle.
 static void disposeDisconnectedConnection(iObject* connection)
 {
     iThread* owner = connection->thread();
@@ -432,21 +380,50 @@ void iINCServer::onConnectionClosed(iINCConnection* conn)
     IX_UNUSED(conn);
 }
 
-void iINCServer::notifyClientDisconnected(iSharedPtr<iObject> connection)
+xuint32 iINCServer::sessionOf(const iINCConnection* conn)
 {
-    IEMIT clientDisconnected(static_cast<iINCConnection*>(connection.data()));
+    return (conn && conn->m_supervisor) ? conn->m_supervisor->session() : 0;
+}
+
+void iINCServer::notifyClientConnected(xuint32 session, iINCConnection* conn)
+{
+    if (isCurrentSession(session))
+        IEMIT clientConnected(conn);
+}
+
+void iINCServer::notifyClientReady(xuint32 session, iINCConnection* conn)
+{
+    if (isCurrentSession(session))
+        IEMIT clientReady(conn);
+}
+
+void iINCServer::notifyClientDisconnected(xuint32 session, iSharedPtr<iObject> connection)
+{
+    if (isCurrentSession(session))
+        IEMIT clientDisconnected(static_cast<iINCConnection*>(connection.data()));
+}
+
+void iINCServer::notifyStreamOpened(xuint32 session, iINCConnection* conn, xuint32 channelId, iString name, xuint32 mode)
+{
+    if (isCurrentSession(session))
+        IEMIT streamOpened(conn, channelId, name, mode);
+}
+
+void iINCServer::notifyStreamClosed(xuint32 session, iINCConnection* conn, xuint32 channelId)
+{
+    if (isCurrentSession(session))
+        IEMIT streamClosed(conn, channelId);
 }
 
 void iINCServer::onClientDisconnected(iINCConnection* conn)
 {
-    ConnectionMap::iterator it = m_connections.find(conn->connectionId());
-    if (it == m_connections.end())
+    iINCSupervisor* supervisor = conn->m_supervisor;
+    bool established = false;
+    if (!supervisor || !supervisor->release(conn, &established))
         return;
-    m_connections.erase(it);
+    conn->m_supervisor = IX_NULLPTR;
 
     // Connections that never finished their handshake are routine under load; keep them out of the info log
-    const bool established = m_supervisor && m_supervisor->isEstablished(conn->connectionId());
-    if (m_supervisor) m_supervisor->release(conn->connectionId());
     if (established)
         ilog_info("[", conn->peerName(), "] Client disconnected, ID:", conn->connectionId());
     else
@@ -454,7 +431,9 @@ void iINCServer::onClientDisconnected(iINCConnection* conn)
     onConnectionClosed(conn);
     conn->clearChannels();
     iSharedPtr<iObject> notification(conn, &disposeDisconnectedConnection);
-    iObject::invokeMethod(this, &iINCServer::notifyClientDisconnected, notification);
+    iObject::invokeMethod(this, &iINCServer::notifyClientDisconnected, supervisor->session(), notification);
+    // Last: a thread that serves no connection any more may go back to the pool, or end
+    supervisor->unload();
 }
 
 void iINCServer::onConnectionBinaryData(iINCConnection* conn, xuint32 channelId, xuint32 seqNum, bool broadcast, xint64 pos, iByteArray data)
@@ -466,9 +445,9 @@ void iINCServer::onConnectionErrorOccurred(iINCConnection* conn, xint32 errorCod
 {
     // Clients hang up all the time, and one that was sent away is expected to; only a broken frame tells about the client
     const bool brokenFrame = (INC_ERROR_PROTOCOL_ERROR == errorCode) || (INC_ERROR_MESSAGE_TOO_LARGE == errorCode);
-    if (m_supervisor && brokenFrame && !conn->isClosing())
-        m_supervisor->record(iINCSupervisor::EVENT_PROTOCOL_VIOLATION, conn,
-                             iString((INC_ERROR_PROTOCOL_ERROR == errorCode) ? "malformed frame" : "frame too large"));
+    if (conn->m_supervisor && brokenFrame)
+        conn->m_supervisor->record(iINCSupervisor::EVENT_PROTOCOL_VIOLATION, conn,
+                                   iString((INC_ERROR_PROTOCOL_ERROR == errorCode) ? "malformed frame" : "frame too large"));
     else
         ilog_debug("[", conn->peerName(), "] Device error occurred, connection ID:", conn->connectionId(), " error:", errorCode);
     conn->close();
@@ -488,8 +467,10 @@ void _iINCPStream::onBinaryDataReceived(iINCConnection* conn, xuint32 channelId,
 
 void iINCServer::dispatchConnectionMessage(iINCConnection* conn, const iINCMessage& msg)
 {
-    // A client that says BYEBYE leaves at once, also in its handshake or while it is being sent away
-    if (INC_MSG_BYEBYE == msg.type()) {
+    // A client leaves at once, also in its handshake or while it is being sent away: a BYEBYE gets its
+    // answer first, and a BYEBYE_ACK of sequence 0 ends the connection unanswered
+    const bool byebye = (INC_MSG_BYEBYE == msg.type());
+    if (byebye || ((INC_MSG_BYEBYE_ACK == msg.type()) && (0 == msg.sequenceNumber()))) {
         xint32 errorCode = INC_OK;
         msg.payload().getInt32(errorCode);
         if (INC_OK == errorCode)
@@ -497,24 +478,27 @@ void iINCServer::dispatchConnectionMessage(iINCConnection* conn, const iINCMessa
         else
             ilog_info("[", conn->peerAddress(), "] Client says BYEBYE: ", iINCErrorString(errorCode),
                       " (error ", errorCode, "), connection ID:", conn->connectionId());
+        if (byebye && (0 != msg.sequenceNumber()))
+            conn->sendMessage(iINCMessage(INC_MSG_BYEBYE_ACK, msg.channelID(), msg.sequenceNumber()));
         conn->close();
         return;
     }
 
-    // A connection that said BYEBYE takes no more requests; it only waits for its client to hang up
-    if (conn->isClosing())
+    // Any other answers the server's own BYEBYE, whose operation closes the connection
+    if (INC_MSG_BYEBYE_ACK == msg.type())
         return;
 
-    if (m_supervisor && ((INC_MSG_PING == msg.type()) || (INC_MSG_HANDSHAKE == msg.type()))) {
+    iINCSupervisor* supervisor = conn->m_supervisor;
+    if (supervisor && ((INC_MSG_PING == msg.type()) || (INC_MSG_HANDSHAKE == msg.type()))) {
         // Both are answered without doing any work, which makes them cheap to flood with
-        if (!m_supervisor->allowProbe(conn)) {
-            conn->byebye(INC_ERROR_PROTOCOL_ERROR);
+        if (!supervisor->allowProbe(conn)) {
+            conn->byebye(INC_ERROR_PROTOCOL_ERROR, false);
             return;
         }
 
         // A datagram source is unverified until its handshake; answering it could reflect traffic at a spoofed address
         if ((INC_MSG_PING == msg.type()) && conn->m_protocol->device()->isDatagram()
-            && !m_supervisor->isEstablished(conn->connectionId()))
+            && !supervisor->isEstablished(conn->connectionId()))
             return;
     }
 
@@ -523,23 +507,27 @@ void iINCServer::dispatchConnectionMessage(iINCConnection* conn, const iINCMessa
 
 bool iINCServer::admitEstablished(iINCConnection* conn)
 {
-    if (!m_supervisor || m_supervisor->establish(conn->connectionId(), conn->m_protocol->device()))
+    if (!conn->m_supervisor || conn->m_supervisor->establish(conn))
         return true;
 
+    conn->m_supervisor->stopTiming(conn);
     conn->byebye(INC_ERROR_TOO_MANY_CONNS);
     return false;
 }
 
 void iINCServer::refuseHandshake(iINCConnection* conn, xint32 errorCode, const iString& reason)
 {
-    if (m_supervisor) m_supervisor->record(iINCSupervisor::EVENT_HANDSHAKE_FAILED, conn, reason);
+    if (conn->m_supervisor) {
+        conn->m_supervisor->record(iINCSupervisor::EVENT_HANDSHAKE_FAILED, conn, reason);
+        conn->m_supervisor->stopTiming(conn);
+    }
     conn->byebye(errorCode);
 }
 
 void iINCServer::closeOnViolation(iINCConnection* conn, const iString& reason)
 {
-    if (m_supervisor) m_supervisor->record(iINCSupervisor::EVENT_PROTOCOL_VIOLATION, conn, reason);
-    conn->byebye(INC_ERROR_PROTOCOL_ERROR);
+    if (conn->m_supervisor) conn->m_supervisor->record(iINCSupervisor::EVENT_PROTOCOL_VIOLATION, conn, reason);
+    conn->byebye(INC_ERROR_PROTOCOL_ERROR, false);
 }
 
 void iINCServer::onConnectionMessageReceived(iINCConnection* conn, const iINCMessage& msg)
@@ -577,15 +565,16 @@ void iINCServer::onConnectionMessageReceived(iINCConnection* conn, const iINCMes
             break;
         }
         default:
-            if (m_supervisor)
-                m_supervisor->record(iINCSupervisor::EVENT_UNHANDLED_MESSAGE, conn,
-                                     iString::asprintf("type %d", static_cast<int>(msg.type())));
+            if (conn->m_supervisor)
+                conn->m_supervisor->record(iINCSupervisor::EVENT_UNHANDLED_MESSAGE, conn,
+                                           iString::asprintf("type %d", static_cast<int>(msg.type())));
             break;
     }
 }
 
 void iINCServer::handleMethodCall(iINCConnection* conn, const iINCMessage& msg)
 {
+    iINCSupervisor* supervisor = conn->m_supervisor;
     xuint16 version;
     iString method;
     iByteArray args;
@@ -593,22 +582,22 @@ void iINCServer::handleMethodCall(iINCConnection* conn, const iINCMessage& msg)
         || !msg.payload().getString(method)
         || !msg.payload().getBytes(args)
         || !msg.payload().eof()) {
-        if (m_supervisor) m_supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("METHOD_CALL"));
+        if (supervisor) supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("METHOD_CALL"));
         replyMethod(conn, msg.sequenceNumber(), INC_ERROR_INVALID_MESSAGE, iByteArray());
         return;
     }
 
-    if (m_supervisor) {
-        const iINCAdmission::Limits& limits = m_supervisor->limits();
+    if (supervisor) {
+        const iINCAdmission::Limits& limits = supervisor->limits();
         const iINCConnection::CallAdmission admission = conn->admitCall(msg.sequenceNumber(), limits.maxPendingCalls, limits.callTimeout);
         if (iINCConnection::CALL_REPEATED == admission) {
             // Running it again could repeat its side effects
-            m_supervisor->record(iINCSupervisor::EVENT_REPEATED_CALL, conn);
+            supervisor->record(iINCSupervisor::EVENT_REPEATED_CALL, conn);
             return;
         }
 
         if (iINCConnection::CALL_REFUSED == admission) {
-            m_supervisor->record(iINCSupervisor::EVENT_CALL_QUOTA, conn);
+            supervisor->record(iINCSupervisor::EVENT_CALL_QUOTA, conn);
             replyMethod(conn, msg.sequenceNumber(), INC_ERROR_RESOURCE_UNAVAILABLE, iByteArray());
             return;
         }
@@ -619,6 +608,7 @@ void iINCServer::handleMethodCall(iINCConnection* conn, const iINCMessage& msg)
 
 void iINCServer::handleStreamOpen(iINCConnection* conn, const iINCMessage& msg)
 {
+    iINCSupervisor* supervisor = conn->m_supervisor;
     iString name;
     xuint32 mode = 0;
     bool peerWantsShmNegotiation = false;
@@ -626,14 +616,14 @@ void iINCServer::handleStreamOpen(iINCConnection* conn, const iINCMessage& msg)
     if (!msg.payload().getString(name)
         || !msg.payload().getUint32(mode)
         || !msg.payload().getBool(peerWantsShmNegotiation)) {
-        if (m_supervisor) m_supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("STREAM_OPEN"));
+        if (supervisor) supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("STREAM_OPEN"));
         return;
     }
 
     // A refusal carries only the int32 error code, before any shared memory is set up for the stream
-    const int channelLimit = m_supervisor ? m_supervisor->limits().maxChannels : 0;
+    const int channelLimit = supervisor ? supervisor->limits().maxChannels : 0;
     if ((channelLimit > 0) && (conn->channelCount() >= channelLimit)) {
-        m_supervisor->record(iINCSupervisor::EVENT_CHANNEL_QUOTA, conn);
+        supervisor->record(iINCSupervisor::EVENT_CHANNEL_QUOTA, conn);
         iINCMessage refusal(INC_MSG_STREAM_OPEN_ACK, msg.channelID(), msg.sequenceNumber());
         refusal.payload().putInt32(INC_ERROR_RESOURCE_UNAVAILABLE);
         conn->sendMessage(refusal);
@@ -647,7 +637,7 @@ void iINCServer::handleStreamOpen(iINCConnection* conn, const iINCMessage& msg)
     if (peerWantsShmNegotiation) {
         if (!msg.payload().getUint16(clientSupportedTypes)
             || !msg.payload().getBytes(clientShmName)) {
-            if (m_supervisor) m_supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("STREAM_OPEN shared memory info"));
+            if (supervisor) supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("STREAM_OPEN shared memory info"));
             return;
         }
 
@@ -681,7 +671,7 @@ void iINCServer::handleStreamOpen(iINCConnection* conn, const iINCMessage& msg)
     }
 
     // Allocate channel
-    xuint32 channelId = conn->registerChannel(new _iINCPStream(this, ++m_nextChannelId, name, static_cast<iINCChannel::Mode>(mode)));
+    xuint32 channelId = conn->registerChannel(new _iINCPStream(this, nextId(), name, static_cast<iINCChannel::Mode>(mode)));
 
     // Send reply with allocated channel ID using type-safe API
     iINCMessage reply(INC_MSG_STREAM_OPEN_ACK, msg.channelID(), msg.sequenceNumber());
@@ -696,40 +686,43 @@ void iINCServer::handleStreamOpen(iINCConnection* conn, const iINCMessage& msg)
 
     ilog_debug("[", conn->peerName(), "][", channelId, "][", msg.sequenceNumber(), "] Allocated stream \"", name, "\", mode=", mode);
     conn->sendMessage(reply);
-    IEMIT iObject::invokeMethod(this, &iINCServer::streamOpened, conn, channelId, name, mode);
+    invokeMethod(this, &iINCServer::notifyStreamOpened, sessionOf(conn), conn, channelId, name, mode);
 }
 
 void iINCServer::handleStreamClose(iINCConnection* conn, const iINCMessage& msg)
 {
     xuint32 channelId = msg.channelID();
     if (!msg.payload().eof()) {
-        if (m_supervisor) m_supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("STREAM_CLOSE"));
+        if (conn->m_supervisor) conn->m_supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("STREAM_CLOSE"));
         return;
     }
 
-    delete conn->unregisterChannel(channelId);
+    iINCChannel* channel = conn->unregisterChannel(channelId);
+    const bool released = (IX_NULLPTR != channel);
+    delete channel;
 
     ilog_debug("[", conn->peerName(), "][", channelId, "][", msg.sequenceNumber(), "] Channel released and confirmed");
     iINCMessage reply(INC_MSG_STREAM_CLOSE_ACK, msg.channelID(), msg.sequenceNumber());
     conn->sendMessage(reply);
-    IEMIT invokeMethod(this, &iINCServer::streamClosed, conn, channelId);
+    if (released) invokeMethod(this, &iINCServer::notifyStreamClosed, sessionOf(conn), conn, channelId);
 }
 
 void iINCServer::handleSubscribeRequest(iINCConnection* conn, const iINCMessage& msg)
 {
+    iINCSupervisor* supervisor = conn->m_supervisor;
     iString pattern;
     if (!msg.payload().getString(pattern) || !msg.payload().eof()) {
-        if (m_supervisor) m_supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("SUBSCRIBE"));
+        if (supervisor) supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("SUBSCRIBE"));
         iINCMessage ack(INC_MSG_SUBSCRIBE_ACK, msg.channelID(), msg.sequenceNumber());
         ack.payload().putInt32(INC_ERROR_INVALID_MESSAGE);
         conn->sendMessage(ack);
         return;
     }
 
-    const int subscriptionLimit = m_supervisor ? m_supervisor->limits().maxSubscriptions : 0;
+    const int subscriptionLimit = supervisor ? supervisor->limits().maxSubscriptions : 0;
     if ((subscriptionLimit > 0) && (static_cast<int>(conn->m_subscriptions.size()) >= subscriptionLimit)
         && (std::find(conn->m_subscriptions.begin(), conn->m_subscriptions.end(), pattern) == conn->m_subscriptions.end())) {
-        m_supervisor->record(iINCSupervisor::EVENT_SUBSCRIPTION_QUOTA, conn);
+        supervisor->record(iINCSupervisor::EVENT_SUBSCRIPTION_QUOTA, conn);
         iINCMessage ack(INC_MSG_SUBSCRIBE_ACK, msg.channelID(), msg.sequenceNumber());
         ack.payload().putInt32(INC_ERROR_RESOURCE_UNAVAILABLE);
         conn->sendMessage(ack);
@@ -752,7 +745,7 @@ void iINCServer::handleUnsubscribeRequest(iINCConnection* conn, const iINCMessag
 {
     iString pattern;
     if (!msg.payload().getString(pattern) || !msg.payload().eof()) {
-        if (m_supervisor) m_supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("UNSUBSCRIBE"));
+        if (conn->m_supervisor) conn->m_supervisor->record(iINCSupervisor::EVENT_MALFORMED_REQUEST, conn, iString("UNSUBSCRIBE"));
         return;
     }
 
@@ -809,7 +802,7 @@ void iINCServer::handleHandshake(iINCConnection* conn, const iINCMessage& msg)
 
     ilog_info("[", conn->peerName(), "][", msg.channelID(), "][", msg.sequenceNumber(),
                 "] Handshake completed with ", remote.nodeName);
-    IEMIT invokeMethod(this, &iINCServer::clientReady, conn);
+    invokeMethod(this, &iINCServer::notifyClientReady, sessionOf(conn), conn);
 }
 
 void iINCServer::sendMethodReply(iINCConnection* conn, xuint32 seqNum, xint32 errorCode, const iByteArray& result)
@@ -818,7 +811,7 @@ void iINCServer::sendMethodReply(iINCConnection* conn, xuint32 seqNum, xint32 er
     iINCMessage reply(INC_MSG_METHOD_REPLY, conn->connectionId(), seqNum);
     reply.payload().putInt32(errorCode);
     reply.payload().putBytes(result);
-    // Calls are counted on the IO thread, so the reply settles its call there; on that thread this is a direct call
+    // Calls are counted on the connection's IO thread, so the reply settles its call there; on that thread this is a direct call
     invokeMethod(conn, &iINCConnection::deliverReply, reply);
 }
 
@@ -843,7 +836,7 @@ void iINCServer::sendBinaryReply(iINCConnection* conn, xuint32 channelId, xuint3
 iSharedDataPointer<iINCOperation> iINCServer::sendBinaryData(iINCConnection* conn, xuint32 channel, xint64 pos, const iByteArray& data)
 {
     IX_ASSERT(conn);
-    // The channel table belongs to the IO thread, which checks the channel when the frame is queued
+    // The channel table belongs to the connection's IO thread, which checks the channel when the frame is queued
     return conn->sendBinaryData(channel, pos, data);
 }
 
@@ -852,82 +845,93 @@ iByteArray iINCServer::acquireBuffer(xsizetype size)
     return iINCProtocol::acquireBuffer(m_globalPool.data(), size);
 }
 
-iString iINCServer::dumpMetrics(bool perConnection) const
+/// One line of admission counters for dumpMetrics()
+static iString admissionMetrics(const iINCAdmission::Ledger& ledger, const iAtomicCounter<xuint64>* events,
+                                const std::vector<iINCDevice*>& listeners)
 {
-    // Connections belong to the IO thread, or the owner thread without one, so collect there while this thread waits.
-    if ((iThread::currentThread() != (m_ioThread ? m_ioThread : thread())) && !m_listenDevices.empty()) {
-        __Action request;
-        request.kind = __Action::METRICS;
-        request.perConnection = perConnection;
-        invokeMethod(m_listenDevices[0], &iINCDevice::customer, reinterpret_cast<xintptr>(&request), BlockingQueuedConnection);
-        return request.metrics;
-    }
+    xuint64 droppedDatagrams = 0;
+    for (size_t i = 0; i < listeners.size(); ++i)
+        droppedDatagrams += listeners[i]->rejectedDatagrams();
 
-    return collectMetrics(perConnection);
+    return iString::asprintf(
+        "\n  admission: pending stream/datagram=%d/%d (peak %d/%d) established stream/datagram=%d/%d (peak %d/%d) "
+        "accepted=%llu refused pending full/per-client=%llu/%llu established full/per-client=%llu/%llu "
+        "handshakeFailures=%llu handshakeTimeouts=%llu protocolViolations=%llu "
+        "malformedRequests=%llu unhandledMessages=%llu keepalive probes/timeouts=%llu/%llu "
+        "writeStalls=%llu pingFloods=%llu quota channels/subscriptions/calls=%llu/%llu/%llu repeatedCalls=%llu "
+        "acceptPauses pending/resource=%llu/%llu datagramsDropped=%llu",
+        ledger.pendingCount(iINCAdmission::STREAM), ledger.pendingCount(iINCAdmission::DATAGRAM),
+        ledger.pendingPeak(iINCAdmission::STREAM), ledger.pendingPeak(iINCAdmission::DATAGRAM),
+        ledger.establishedCount(iINCAdmission::STREAM), ledger.establishedCount(iINCAdmission::DATAGRAM),
+        ledger.establishedPeak(iINCAdmission::STREAM), ledger.establishedPeak(iINCAdmission::DATAGRAM),
+        (unsigned long long)events[iINCSupervisor::EVENT_ACCEPTED].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_REJECTED_PENDING_FULL].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_REJECTED_PENDING_PER_CLIENT].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_REJECTED_ESTABLISHED_FULL].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_REJECTED_ESTABLISHED_PER_CLIENT].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_HANDSHAKE_FAILED].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_HANDSHAKE_TIMEOUT].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_PROTOCOL_VIOLATION].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_MALFORMED_REQUEST].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_UNHANDLED_MESSAGE].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_KEEPALIVE_PROBE].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_KEEPALIVE_TIMEOUT].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_WRITE_STALL].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_PROBE_FLOOD].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_CHANNEL_QUOTA].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_SUBSCRIPTION_QUOTA].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_CALL_QUOTA].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_REPEATED_CALL].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_ACCEPT_PAUSED_PENDING].value(),
+        (unsigned long long)events[iINCSupervisor::EVENT_ACCEPT_PAUSED_RESOURCE].value(),
+        (unsigned long long)droppedDatagrams);
 }
 
-iString iINCServer::collectMetrics(bool perConnection) const
+iString iINCServer::dumpMetrics(bool perConnection) const
 {
-    xuint64 msgTx = 0, msgRx = 0, bytesTx = 0, bytesRx = 0;
-    xuint64 binTx = 0, binRx = 0, binInvalid = 0, binUnknown = 0, shmHit = 0, shmMiss = 0;
-    xuint64 opsNew = 0, opsDone = 0, opsTimeout = 0;
-    xuint64 qDrops = 0, qPeak = 0;
-    iString detail;
+    iINCMetricsTally tally;
+    int activeThreads = 0;
+    int idleThreads = 0;
+    iINCThreadPool* pool = m_pool;
+    if (pool) {
+        // An IO thread takes the counters the others last published, since waiting for one of them
+        // could deadlock with it, and lists only its own connections
+        const iObject* own = pool->currentWorker();
+        for (int i = 0; i < pool->size(); ++i) {
+            iINCSupervisor* supervisor = static_cast<iINCSupervisor*>(pool->acquire(i));
+            if (!supervisor)
+                continue;
 
-    for (ConnectionMap::const_iterator it = m_connections.begin(); it != m_connections.end(); ++it) {
-        const iINCMetrics::Snapshot s = it->second->m_protocol->metrics().snapshot();
-        msgTx      += s.messagesSent;
-        msgRx      += s.messagesReceived;
-        bytesTx    += s.bytesSent;
-        bytesRx    += s.bytesReceived;
-        binTx      += s.binaryFramesSent;
-        binRx      += s.binaryFramesRecv;
-        binInvalid += s.binaryFramesInvalid;
-        binUnknown += s.binaryFramesUnknownChannel;
-        shmHit     += s.shmHits;
-        shmMiss    += s.shmMisses;
-        opsNew     += s.operationsCreated;
-        opsDone    += s.operationsCompleted;
-        opsTimeout += s.operationsTimeout;
-        qDrops     += s.sendQueueDrops;
-        if (s.sendQueuePeak > qPeak) qPeak = s.sendQueuePeak;
-
-        if (perConnection) {
-            detail += iString::asprintf(
-                "\n  [%s#%u] msg tx/rx=%llu/%llu bytes tx/rx=%llu/%llu "
-                "bin tx/rx=%llu/%llu binDropped invalid/unknownChannel=%llu/%llu shm hit/miss=%llu/%llu "
-                "ops new/done/timeout=%llu/%llu/%llu "
-                "queueDrops=%llu queuePeak=%llu",
-                it->second->peerName().toUtf8().constData(),
-                (unsigned)it->second->connectionId(),
-                (unsigned long long)s.messagesSent, (unsigned long long)s.messagesReceived,
-                (unsigned long long)s.bytesSent, (unsigned long long)s.bytesReceived,
-                (unsigned long long)s.binaryFramesSent, (unsigned long long)s.binaryFramesRecv,
-                (unsigned long long)s.binaryFramesInvalid, (unsigned long long)s.binaryFramesUnknownChannel,
-                (unsigned long long)s.shmHits, (unsigned long long)s.shmMisses,
-                (unsigned long long)s.operationsCreated, (unsigned long long)s.operationsCompleted,
-                (unsigned long long)s.operationsTimeout,
-                (unsigned long long)s.sendQueueDrops, (unsigned long long)s.sendQueuePeak);
+            if (supervisor == own)
+                supervisor->collectMetrics(perConnection, &tally);
+            else if (own)
+                supervisor->addPublished(&tally);
+            else
+                invokeMethod(supervisor, &iINCSupervisor::collectMetrics, perConnection, &tally, iShell::BlockingQueuedConnection);
+            pool->release(i);
         }
+        pool->threadCounts(&activeThreads, &idleThreads);
     }
 
+    const iINCMetrics::Snapshot& s = tally.totals;
     iString result = iString::asprintf(
         "INC Metrics: msg tx/rx=%llu/%llu bytes tx/rx=%llu/%llu "
         "bin tx/rx=%llu/%llu binDropped invalid/unknownChannel=%llu/%llu shm hit/miss=%llu/%llu "
         "ops new/done/timeout=%llu/%llu/%llu "
         "queueDrops=%llu queuePeak=%llu "
-        "connections=%llu",
-        (unsigned long long)msgTx, (unsigned long long)msgRx,
-        (unsigned long long)bytesTx, (unsigned long long)bytesRx,
-        (unsigned long long)binTx, (unsigned long long)binRx,
-        (unsigned long long)binInvalid, (unsigned long long)binUnknown,
-        (unsigned long long)shmHit, (unsigned long long)shmMiss,
-        (unsigned long long)opsNew, (unsigned long long)opsDone,
-        (unsigned long long)opsTimeout,
-        (unsigned long long)qDrops, (unsigned long long)qPeak,
-        (unsigned long long)m_connections.size());
-    if (m_supervisor) result += m_supervisor->metrics();
-    result += detail;
+        "connections=%llu ioThreads active/idle=%d/%d",
+        (unsigned long long)s.messagesSent, (unsigned long long)s.messagesReceived,
+        (unsigned long long)s.bytesSent, (unsigned long long)s.bytesReceived,
+        (unsigned long long)s.binaryFramesSent, (unsigned long long)s.binaryFramesRecv,
+        (unsigned long long)s.binaryFramesInvalid, (unsigned long long)s.binaryFramesUnknownChannel,
+        (unsigned long long)s.shmHits, (unsigned long long)s.shmMisses,
+        (unsigned long long)s.operationsCreated, (unsigned long long)s.operationsCompleted,
+        (unsigned long long)s.operationsTimeout,
+        (unsigned long long)s.sendQueueDrops, (unsigned long long)s.sendQueuePeak,
+        (unsigned long long)tally.connections, activeThreads, idleThreads);
+    // The first primary serves for as long as the session, so its ledger is there to read
+    if (pool) result += admissionMetrics(*static_cast<iINCSupervisor*>(pool->worker(0))->ledger(), m_events, m_listenDevices);
+    result += tally.detail;
     return result;
 }
 

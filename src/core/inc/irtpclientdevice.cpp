@@ -21,8 +21,6 @@
 
 namespace iShell {
 
-static const xsizetype kMaxReassemblyBytes = 16 * 1024 * 1024;
-
 iRtpClientDevice::iRtpClientDevice(iRtpDevice* server, iObject* parent)
     : iINCDevice(ROLE_CLIENT, parent)
     , m_server(server)
@@ -31,11 +29,6 @@ iRtpClientDevice::iRtpClientDevice(iRtpDevice* server, iObject* parent)
     , m_ssrc(iRtpRandom32())
     , m_txSeq(static_cast<xuint16>(iRtpRandom32()))
     , m_txTimestamp(iRtpRandom32())
-    , m_txPacketIndex(0)
-    , m_txMessageSize(0)
-    , m_rxTimestamp(0)
-    , m_rxExpectSeq(0)
-    , m_rxHave(false)
 {
     std::memset(&m_clientAddr, 0, sizeof(m_clientAddr));
     iIODevice::open(iIODevice::ReadWrite | iIODevice::Unbuffered);
@@ -50,11 +43,6 @@ iRtpClientDevice::iRtpClientDevice(iRtpDevice* server, const struct sockaddr_sto
     , m_ssrc(iRtpRandom32())
     , m_txSeq(static_cast<xuint16>(iRtpRandom32()))
     , m_txTimestamp(iRtpRandom32())
-    , m_txPacketIndex(0)
-    , m_txMessageSize(0)
-    , m_rxTimestamp(0)
-    , m_rxExpectSeq(0)
-    , m_rxHave(false)
 {
     setPeerIdentity(clientAddr);
     iIODevice::open(iIODevice::ReadWrite | iIODevice::Unbuffered);
@@ -113,71 +101,14 @@ xint64 iRtpClientDevice::writeData(const iByteArray& data)
 xint64 iRtpClientDevice::writeMessage(const iINCMessage& msg, xint64 offset)
 {
     if (offset != 0) return -1;
-    if (m_txPackets.empty()) {
-        iRtpDevice::buildPackets(msg, m_ssrc, m_txSeq, m_txTimestamp++, m_server->maxPayloadSize(), m_txPackets);
-        m_txPacketIndex = 0;
-        m_txMessageSize = static_cast<xint64>(sizeof(iINCMessageHeader)) + msg.payload().data().size();
-    }
-    while (m_txPacketIndex < m_txPackets.size()) {
-        const iByteArray& packet = m_txPackets[m_txPacketIndex];
-        const xint64 sent = m_server->sendToClient(&m_clientAddr, packet);
-        if (sent == 0)
-            return 0;
-        if (sent != packet.size()) {
-            m_txPackets.clear();
-            m_txPacketIndex = 0;
-            return -1;
-        }
-        ++m_txPacketIndex;
-    }
-    m_txPackets.clear();
-    m_txPacketIndex = 0;
-    return m_txMessageSize;
+    return m_server->sendFragments(m_tx, msg, m_ssrc, m_txSeq, m_txTimestamp, &m_clientAddr);
 }
 
-void iRtpClientDevice::emitMessageFromAccum()
+void iRtpClientDevice::receivedPacket(const iRtpHeader& header, const char* payload, xsizetype size)
 {
-    if (m_rxAccum.size() < static_cast<xsizetype>(sizeof(iINCMessageHeader))) {
-        return;
-    }
     iINCMessage msg(INC_MSG_INVALID, 0, 0);
-    xint32 payloadLen = msg.parseHeader(iByteArrayView(m_rxAccum.constData(), sizeof(iINCMessageHeader)));
-    if (payloadLen < 0) {
-        return;
-    }
-    if (static_cast<xint64>(m_rxAccum.size()) < static_cast<xint64>(sizeof(iINCMessageHeader) + payloadLen)) {
-        return;
-    }
-    msg.payload().setData(m_rxAccum.mid(static_cast<xsizetype>(sizeof(iINCMessageHeader)), payloadLen));
-    IEMIT messageReceived(msg);
-}
-
-void iRtpClientDevice::receivedPacket(const iRtpPacket& packet)
-{
-    const iRtpHeader& rh = packet.header();
-    if (!m_rxHave || rh.timestamp != m_rxTimestamp) {
-        m_rxAccum = iByteArray();
-        m_rxTimestamp = rh.timestamp;
-        m_rxExpectSeq = rh.sequenceNumber;
-        m_rxHave = true;
-    }
-    if (rh.sequenceNumber != m_rxExpectSeq) {
-        m_rxAccum = iByteArray();
-        m_rxHave = false;
-        return;
-    }
-    m_rxExpectSeq = static_cast<xuint16>(rh.sequenceNumber + 1);
-    if (m_rxAccum.size() + packet.payload().size() > kMaxReassemblyBytes) {
-        m_rxAccum = iByteArray();
-        m_rxHave = false;
-        return;
-    }
-    m_rxAccum.append(packet.payload());
-    if (rh.marker) {
-        emitMessageFromAccum();
-        m_rxAccum = iByteArray();
-        m_rxHave = false;
-    }
+    if (m_rx.add(header, payload, size, &msg))
+        IEMIT messageReceived(msg);
 }
 
 void iRtpClientDevice::close()
@@ -190,9 +121,8 @@ void iRtpClientDevice::close()
         m_server->removeClient(this);
     }
     m_monitorEvents = 0;
-    m_txPackets.clear();
-    m_txPacketIndex = 0;
-    m_txMessageSize = 0;
+    m_tx = iRtpDevice::Fragments();
+    m_rx.reset();
     iIODevice::close();
     IEMIT disconnected();
 }

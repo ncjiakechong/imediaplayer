@@ -73,6 +73,8 @@ set (ComSource
         inc/iinccontext.cpp
         inc/iincserver.cpp
         inc/iincadmission.cpp
+        inc/iincsupervisor.cpp
+        inc/iincthreadpool.cpp
         inc/iincrouter.cpp
         inc/iincconnection.cpp
         inc/iincstream.cpp

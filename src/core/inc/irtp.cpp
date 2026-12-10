@@ -1,6 +1,7 @@
 #include "irtp.h"
 
 #include <core/global/iendian.h>
+#include <core/thread/iatomiccounter.h>
 
 #include <algorithm>
 #include <cstring>
@@ -15,19 +16,25 @@ xuint32 iRtpRandom32()
 {
     // xorshift32 seeded once from wall-clock XOR a static address (ASLR gives
     // per-process entropy); advances every call so a single device gets
-    // distinct SSRC / timestamp / sequence starts.
-    static xuint32 s_state = 0;
-    if (s_state == 0) {
-        s_state = static_cast<xuint32>(::time(IX_NULLPTR))
-                ^ static_cast<xuint32>(reinterpret_cast<xuintptr>(&s_state))
-                ^ 0x9e3779b9u;
-        if (s_state == 0)
-            s_state = 0x12345678u;
-    }
-    s_state ^= s_state << 13;
-    s_state ^= s_state >> 17;
-    s_state ^= s_state << 5;
-    return s_state;
+    // distinct SSRC / timestamp / sequence starts. Devices are created on any
+    // IO thread, so a step only lands if no other call advanced the state meanwhile.
+    static iAtomicCounter<xuint32> s_state(0);
+    xuint32 current = s_state.value();
+    xuint32 next = 0;
+    do {
+        next = current;
+        if (0 == next) {
+            next = static_cast<xuint32>(::time(IX_NULLPTR))
+                 ^ static_cast<xuint32>(reinterpret_cast<xuintptr>(&s_state))
+                 ^ 0x9e3779b9u;
+            if (0 == next)
+                next = 0x12345678u;
+        }
+        next ^= next << 13;
+        next ^= next >> 17;
+        next ^= next << 5;
+    } while (!s_state.testAndSet(current, next, current));
+    return next;
 }
 
 // Thin adapters over core's iendian.h: read/write network-order (big-endian)
@@ -44,20 +51,6 @@ static xuint32 getBE32(const char* data, xsizetype index)
 
 static void appendU8(iByteArray* out, xuint8 value)
 { out->append(static_cast<char>(value)); }
-
-static void appendBE16(iByteArray* out, xuint16 value)
-{
-    char buf[sizeof(xuint16)];
-    iToBigEndian<xuint16>(value, buf);
-    out->append(buf, sizeof(buf));
-}
-
-static void appendBE32(iByteArray* out, xuint32 value)
-{
-    char buf[sizeof(xuint32)];
-    iToBigEndian<xuint32>(value, buf);
-    out->append(buf, sizeof(buf));
-}
 
 static void appendBytes(iByteArray* out, const char* data, xsizetype size)
 {
@@ -165,31 +158,39 @@ iRtpPacket::iRtpPacket(const iRtpHeader& header, const iByteArray& payload)
 {
 }
 
+xsizetype iRtpPacket::writeHeader(const iRtpHeader& header, char* out)
+{
+    xuint8 first = 0x80;
+    if (header.padding)
+        first |= 0x20;
+    if (header.extension)
+        first |= 0x10;
+    first |= static_cast<xuint8>(header.csrc.size() & 0x0f);
+    out[0] = static_cast<char>(first);
+    out[1] = static_cast<char>((header.marker ? 0x80 : 0) | (header.payloadType & 0x7f));
+    iToBigEndian<xuint16>(header.sequenceNumber, out + 2);
+    iToBigEndian<xuint32>(header.timestamp, out + 4);
+    iToBigEndian<xuint32>(header.ssrc, out + 8);
+    const size_t csrcCount = std::min<size_t>(header.csrc.size(), 15);
+    for (size_t i = 0; i < csrcCount; ++i)
+        iToBigEndian<xuint32>(header.csrc[i], out + FixedHeaderSize + i * 4);
+    return FixedHeaderSize + xsizetype(csrcCount) * 4;
+}
+
 iByteArray iRtpPacket::encode() const
 {
+    char header[MaxHeaderSize];
+    const xsizetype headerSize = writeHeader(m_header, header);
     iByteArray out;
-    out.reserve(FixedHeaderSize + xsizetype(m_header.csrc.size() * 4) + m_payload.size());
-    xuint8 first = 0x80;
-    if (m_header.padding)
-        first |= 0x20;
-    if (m_header.extension)
-        first |= 0x10;
-    first |= static_cast<xuint8>(m_header.csrc.size() & 0x0f);
-    appendU8(&out, first);
-    appendU8(&out, static_cast<xuint8>((m_header.marker ? 0x80 : 0) | (m_header.payloadType & 0x7f)));
-    appendBE16(&out, m_header.sequenceNumber);
-    appendBE32(&out, m_header.timestamp);
-    appendBE32(&out, m_header.ssrc);
-    const size_t csrcCount = std::min<size_t>(m_header.csrc.size(), 15);
-    for (size_t i = 0; i < csrcCount; ++i)
-        appendBE32(&out, m_header.csrc[i]);
+    out.reserve(headerSize + m_payload.size());
+    out.append(header, headerSize);
     appendBytes(&out, m_payload.constData(), m_payload.size());
     return out;
 }
 
-bool iRtpPacket::decode(const char* data, xsizetype size, iRtpPacket* packet)
+bool iRtpPacket::parse(const char* data, xsizetype size, iRtpHeader* header, xsizetype* offset, xsizetype* payloadSize)
 {
-    if (!data || !packet || size < FixedHeaderSize)
+    if (!data || !header || size < FixedHeaderSize)
         return false;
 
     const xuint8 first = getU8(data, 0);
@@ -202,18 +203,18 @@ bool iRtpPacket::decode(const char* data, xsizetype size, iRtpPacket* packet)
     if (size < headerSize)
         return false;
 
-    iRtpHeader header;
-    header.padding = (first & 0x20) != 0;
-    header.extension = (first & 0x10) != 0;
-    header.marker = (getU8(data, 1) & 0x80) != 0;
-    header.payloadType = getU8(data, 1) & 0x7f;
-    header.sequenceNumber = getBE16(data, 2);
-    header.timestamp = getBE32(data, 4);
-    header.ssrc = getBE32(data, 8);
+    iRtpHeader parsed;
+    parsed.padding = (first & 0x20) != 0;
+    parsed.extension = (first & 0x10) != 0;
+    parsed.marker = (getU8(data, 1) & 0x80) != 0;
+    parsed.payloadType = getU8(data, 1) & 0x7f;
+    parsed.sequenceNumber = getBE16(data, 2);
+    parsed.timestamp = getBE32(data, 4);
+    parsed.ssrc = getBE32(data, 8);
     for (xuint8 i = 0; i < csrcCount; ++i)
-        header.csrc.push_back(getBE32(data, FixedHeaderSize + xsizetype(i) * 4));
+        parsed.csrc.push_back(getBE32(data, FixedHeaderSize + xsizetype(i) * 4));
 
-    if (header.extension) {
+    if (parsed.extension) {
         if (size < headerSize + 4)
             return false;
         const xuint16 extensionWords = getBE16(data, headerSize + 2);
@@ -223,15 +224,28 @@ bool iRtpPacket::decode(const char* data, xsizetype size, iRtpPacket* packet)
     }
 
     xsizetype paddingSize = 0;
-    if (header.padding) {
+    if (parsed.padding) {
         paddingSize = getU8(data, size - 1);
         if (paddingSize <= 0 || paddingSize > size - headerSize)
             return false;
     }
 
-    const xsizetype payloadSize = size - headerSize - paddingSize;
+    *header = parsed;
+    *offset = headerSize;
+    *payloadSize = size - headerSize - paddingSize;
+    return true;
+}
+
+bool iRtpPacket::decode(const char* data, xsizetype size, iRtpPacket* packet)
+{
+    iRtpHeader header;
+    xsizetype offset = 0;
+    xsizetype payloadSize = 0;
+    if (!packet || !parse(data, size, &header, &offset, &payloadSize))
+        return false;
+
     packet->m_header = header;
-    packet->m_payload = iByteArray(data + headerSize, payloadSize);
+    packet->m_payload = iByteArray(data + offset, payloadSize);
     return true;
 }
 

@@ -12,6 +12,7 @@
 
 #include <core/io/iiodevice.h>
 #include <core/inc/iincmessage.h>
+#include <core/thread/iatomiccounter.h>
 
 struct sockaddr_storage;
 
@@ -93,8 +94,8 @@ public:
     /// Listener only: a datagram from an unknown peer is dropped unless it starts a HANDSHAKE
     void setHandshakeRequired(bool required) { m_handshakeRequired = required; }
 
-    /// Datagrams dropped because an unknown peer did not start with a HANDSHAKE
-    xuint64 rejectedDatagrams() const { return m_rejectedDatagrams; }
+    /// Datagrams dropped because an unknown peer did not start with a HANDSHAKE; any thread
+    xuint64 rejectedDatagrams() const { return m_rejectedDatagrams.value(); }
 
     /// Start async event monitoring (attach EventSource to dispatcher)
     /// @details Must be called AFTER connecting signals to ensure no events are missed.
@@ -130,8 +131,6 @@ public:
     void disconnected();
     void errorOccurred(xint32 errorCode);
 
-    void customer(xintptr action);
-
 protected:
     void setPeerIdentity(const iINCPeerKey& key, bool trusted);
 
@@ -145,7 +144,7 @@ private:
     Role m_role;  ///< Device role (client or server)
     bool m_trustedPeer;
     bool m_handshakeRequired;
-    xuint64 m_rejectedDatagrams;
+    iAtomicCounter<xuint64> m_rejectedDatagrams;
     iINCPeerKey m_peerKey;
 
     IX_DISABLE_COPY(iINCDevice)
