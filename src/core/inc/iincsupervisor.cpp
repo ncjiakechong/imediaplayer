@@ -582,7 +582,13 @@ void iINCSupervisor::onNewConnection(iINCDevice* device)
     }
 
     // Not monitored yet, the device stays quiet until the thread it moves to sets it up
-    device->moveToThread(m_pool->thread(target));
+    if (!device->moveToThread(m_pool->thread(target))) {
+        device->close();
+        device->deleteLater();
+        iINCAdmission::refund(*m_ledger, ticket);
+        m_pool->dropLoad(target);
+        return;
+    }
     iCoreApplication::postEvent(m_pool->worker(target), new iINCHandoffEvent(m_pool, target, m_ledger.data(), device, id, ticket));
 }
 

@@ -3,8 +3,8 @@
 // chance to drop it, and nothing else in the suite would notice a dropped event.
 //
 // Phase A drives the wakeUp()/canWait handshake against a sleeping consumer.
-// Phase B drives the drain() forwarding path, where a producer latches a queue the
-// receiver is about to leave.
+// Phase B checks per-producer FIFO across a moving parent/child pair, including
+// posts that straddle the point where the old queue stops accepting work.
 
 #include <atomic>
 #include <chrono>
@@ -28,12 +28,26 @@ const int kPerProducer = 50000;
 std::atomic<int> g_delivered(0);
 std::atomic<bool> g_stop(false);
 
+struct Message : iEvent
+{
+    Message(int source, int sequence) : iEvent(kType), source(source), sequence(sequence) {}
+    int source, sequence;
+};
+
 class Sink : public iObject
 {
 public:
+    explicit Sink(Sink* parent = nullptr) : iObject(parent), root(parent ? parent : this) {}
+    Sink* const root;
+    int next[kProducers] = {};
+    int outOfOrder = 0;
+
     virtual bool event(iEvent* e) IX_OVERRIDE
     {
         if (e->type() == kType) {
+            const Message* message = static_cast<const Message*>(e);
+            if (root->next[message->source]++ != message->sequence)
+                ++root->outOfOrder;
             g_delivered.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -47,14 +61,15 @@ protected:
     virtual void run() IX_OVERRIDE { exec(); }
 };
 
-void postFixed(iObject* target)
+void postFixed(iObject* target, int source)
 {
     for (int i = 0; i < kPerProducer; ++i)
-        iCoreApplication::postEvent(target, new iEvent(kType));
+        iCoreApplication::postEvent(target, new Message(source, i));
 }
 
-void postUntilStop(iObject* target, std::atomic<int>* posted)
+void postUntilStop(iObject* target, iObject* child, int source, std::atomic<int>* posted)
 {
+    int sequence = 0;
     while (!g_stop.load(std::memory_order_acquire)) {
         // The consumer is one thread that is also driving the migrations, so an
         // unthrottled producer just exhausts memory before proving anything.
@@ -62,7 +77,8 @@ void postUntilStop(iObject* target, std::atomic<int>* posted)
             std::this_thread::sleep_for(std::chrono::microseconds(200));
             continue;
         }
-        iCoreApplication::postEvent(target, new iEvent(kType));
+        iCoreApplication::postEvent((sequence & 1) ? child : target, new Message(source, sequence));
+        ++sequence;
         posted->fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -101,7 +117,7 @@ int main(int argc, char** argv)
         g_delivered.store(0);
         std::vector<std::thread> producers;
         for (int i = 0; i < kProducers; ++i)
-            producers.push_back(std::thread(postFixed, sink));
+            producers.push_back(std::thread(postFixed, sink, i));
         for (size_t i = 0; i < producers.size(); ++i)
             producers[i].join();
 
@@ -117,19 +133,24 @@ int main(int argc, char** argv)
         if (!sink->moveToThread(mainThread))
             return 91;
         iCoreApplication::dispatchPostedEvents(IX_NULLPTR, 0);
+        if (sink->outOfOrder) {
+            fprintf(stderr, "PHASE_A out_of_order=%d\n", sink->outOfOrder);
+            ++failures;
+        }
         delete sink;
     }
 
     // Phase B: receiver migrating out from under producers that already latched a queue.
     {
         Sink* sink = new Sink;
+        Sink* child = new Sink(sink);
         g_delivered.store(0);
         g_stop.store(false);
         std::atomic<int> posted(0);
 
         std::vector<std::thread> producers;
         for (int i = 0; i < kProducers; ++i)
-            producers.push_back(std::thread(postUntilStop, sink, &posted));
+            producers.push_back(std::thread(postUntilStop, sink, child, i, &posted));
 
         for (int round = 0; round < 3000; ++round) {
             if (!sink->moveToThread(IX_NULLPTR))
@@ -151,8 +172,9 @@ int main(int argc, char** argv)
         }
 
         const int got = g_delivered.load();
-        if (got != expected) {
-            fprintf(stderr, "PHASE_B posted=%d delivered=%d lost=%d\n", expected, got, expected - got);
+        if (got != expected || sink->outOfOrder) {
+            fprintf(stderr, "PHASE_B posted=%d delivered=%d lost=%d out_of_order=%d\n",
+                    expected, got, expected - got, sink->outOfOrder);
             ++failures;
         }
 

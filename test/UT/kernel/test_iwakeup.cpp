@@ -21,8 +21,8 @@ TEST_F(IWakeupTest, GetPollfd) {
     iWakeup wakeup;
     iPollFD fd;
     wakeup.getPollfd(&fd);
-    EXPECT_GE(fd.fd, 0);
-    EXPECT_EQ(fd.events, IX_IO_IN);
+    EXPECT_GE(fd.pfd.fd, 0);
+    EXPECT_EQ(fd.pfd.events, IX_IO_IN);
 }
 
 TEST_F(IWakeupTest, SignalAndAcknowledge) {

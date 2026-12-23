@@ -14,12 +14,66 @@
 #include "core/kernel/ievent.h"
 #include "core/kernel/ideadlinetimer.h"
 #include "core/kernel/icoreapplication.h"
+#include "core/utils/ifreelist.h"
 
 #include "kernel/itimerinfo.h"
 
 #define ILOG_TAG "ix_core"
 
 namespace iShell {
+
+// IDs are process-wide so a timer can keep its ID when it changes threads.
+struct iTimerIdFreeListConstants
+{
+    enum
+    {
+        InitialNextValue = 1,
+        IndexMask = 0x0000ffff,
+        SerialMask = static_cast<xuint32>(~IndexMask & ~0x80000000),
+        SerialCounter = IndexMask + 1,
+        MaxIndex = IndexMask,
+        BlockCount = 6
+    };
+
+    static const int Sizes[BlockCount];
+};
+
+enum {
+    Offset0 = 0x00000000,
+    Offset1 = 0x00000040,
+    Offset2 = 0x00000100,
+    Offset3 = 0x00000800,
+    Offset4 = 0x00001000,
+    Offset5 = 0x00008000,
+
+    Size0 = Offset1 - Offset0,
+    Size1 = Offset2 - Offset1,
+    Size2 = Offset3 - Offset2,
+    Size3 = Offset4 - Offset3,
+    Size4 = Offset5 - Offset4,
+    Size5 = iTimerIdFreeListConstants::MaxIndex - Offset5
+};
+
+const int iTimerIdFreeListConstants::Sizes[iTimerIdFreeListConstants::BlockCount] = {
+    Size0,
+    Size1,
+    Size2,
+    Size3,
+    Size4,
+    Size5
+};
+
+typedef iFreeList<void, iTimerIdFreeListConstants> iTimerIdFreeList;
+static iTimerIdFreeList timerIdFreeList;
+
+int iTimerInfoList::allocateTimerId()
+{ return timerIdFreeList.next(); }
+
+void iTimerInfoList::releaseTimerId(int timerId)
+{
+    if (timerId > 0)
+        timerIdFreeList.release(timerId);
+}
 
 static xint64 roundToSecs(xint64 interval)
 {
@@ -46,11 +100,8 @@ iTimerInfoList::iTimerInfoList()
 
 iTimerInfoList::~iTimerInfoList()
 {
-    for (TimerContainer::iterator it = m_timers.begin(); it != m_timers.end(); ++it) {
-        if (it->activateRef)
-            *(it->activateRef) = IX_NULLPTR;
-    }
-    m_timers.clear();
+    while (!m_timers.empty())
+        eraseTimer(m_timers.begin());
 }
 
 xint64 iTimerInfoList::updateCurrentTime()
@@ -60,31 +111,29 @@ xint64 iTimerInfoList::updateCurrentTime()
 }
 
 /*
-  Inserts a timer after every timer expiring no later than it, so that timers expiring
-  together fire in the order they were set.
+  Returns the place, within [front, back), after every timer expiring no later than timeout, so
+  that timers expiring together fire in the order they were set.
 */
-iTimerInfoList::TimerContainer::iterator iTimerInfoList::timerInsert(const TimerInfo& ti)
+iTimerInfoList::TimerContainer::iterator iTimerInfoList::timerPosition(xint64 timeout, TimerContainer::iterator front, TimerContainer::iterator back)
 {
     // Most timers go next to one end: one set now for a usual interval after the others, one due
     // at once before them. A long timer waiting at the back, or one already due at the front, would
     // turn a search from the other end into a walk over every timer, so the place is looked for
-    // from both ends at once: those before front expire no later than ti, those from back on later.
-    TimerContainer::iterator front = m_timers.begin();
-    TimerContainer::iterator back = m_timers.end();
+    // from both ends at once: those before front expire no later than timeout, those from back on later.
     while (front != back) {
-        if (ti.timeout < front->timeout)
-            return m_timers.insert(front, ti);
+        if (timeout < front->timeout)
+            return front;
         ++front;
         if (front == back)
             break;
 
         TimerContainer::iterator last = back;
         --last;
-        if (!(ti.timeout < last->timeout))
-            return m_timers.insert(back, ti);
+        if (!(timeout < last->timeout))
+            return back;
         back = last;
     }
-    return m_timers.insert(back, ti);
+    return back;
 }
 
 static void calculateCoarseTimerTimeout(iTimerInfoList::TimerInfo &t, xint64 currentTime)
@@ -315,67 +364,54 @@ void iTimerInfoList::registerTimer(int timerId, xint64 interval, TimerType timer
         break;
     }
 
-    timerInsert(t);
+    m_timers.insert(timerPosition(t.timeout, m_timers.begin(), m_timers.end()), t);
 }
 
-bool iTimerInfoList::unregisterTimer(int timerId)
+iTimerInfoList::TimerContainer::iterator iTimerInfoList::eraseTimer(TimerContainer::iterator it)
 {
-    iEventDispatcher::releaseTimerId(timerId);
-    TimerContainer::iterator it = m_timers.begin();
-    while (it != m_timers.end()) {
-        if (it->id == timerId) {
-            // found it
-            if (it->id == m_firstTimerInfo.id)
-                m_firstTimerInfo = TimerInfo();
-            if (it->activateRef)
-                *(it->activateRef) = IX_NULLPTR;
+    if (it->id == m_firstTimerInfo.id)
+        m_firstTimerInfo = TimerInfo();
+    if (it->activateRef)
+        *(it->activateRef) = IX_NULLPTR;
+    return m_timers.erase(it);
+}
 
-            it = m_timers.erase(it);
-
-            return true;
+void iTimerInfoList::unregisterTimer(int timerId)
+{
+    // Stopped timers are often an in-flight alarm at the front or one just
+    // armed at the back, so search from both ends.
+    TimerContainer::iterator front = m_timers.begin();
+    TimerContainer::iterator back = m_timers.end();
+    while (front != back) {
+        if (front->id == timerId) {
+            eraseTimer(front);
+            return;
         }
-
-        ++it;
-    }
-
-    // id not found
-    return false;
-}
-
-bool iTimerInfoList::unregisterTimers(iObject *object, bool releaseId)
-{
-    if (m_timers.size() <= 0)
-        return false;
-
-    TimerContainer::iterator it = m_timers.begin();
-    while (it != m_timers.end()) {
-        if (it->obj == object) {
-            // object found
-            if (releaseId)
-                iEventDispatcher::releaseTimerId(it->id);
-            if (it->id == m_firstTimerInfo.id)
-                m_firstTimerInfo = TimerInfo();
-            if (it->activateRef)
-                *(it->activateRef) = IX_NULLPTR;
-
-            it = m_timers.erase(it);
-            continue;
+        if (++front == back)
+            return;
+        if ((--back)->id == timerId) {
+            eraseTimer(back);
+            return;
         }
-
-        ++it;
     }
-
-    return true;
 }
 
-std::list<iEventDispatcher::TimerInfo> iTimerInfoList::registeredTimers(iObject *object) const
+void iTimerInfoList::unregisterTimers(iObject *object)
 {
-    std::list<iEventDispatcher::TimerInfo> list;
+    for (TimerContainer::iterator it = m_timers.begin(); it != m_timers.end(); ) {
+        if (it->obj == object)
+            it = eraseTimer(it);
+        else
+            ++it;
+    }
+}
+
+std::list<iTimerInfoList::TimerInfo> iTimerInfoList::registeredTimers(iObject *object) const
+{
+    std::list<TimerInfo> list;
     for (TimerContainer::const_iterator it = m_timers.begin(); it != m_timers.end(); ++it) {
-        if (it->obj == object) {
-            iEventDispatcher::TimerInfo insert(it->id, it->interval, it->timerType, it->userdata);
-            list.push_back(insert);
-        }
+        if (it->obj == object)
+            list.push_back(*it);
     }
 
     return list;
@@ -406,30 +442,26 @@ int iTimerInfoList::activateTimers()
         if (m_timers.size() <= 0)
             break;
 
-        TimerInfo currentTimerInfo = m_timers.front();
-        if (currentTime < currentTimerInfo.timeout)
+        TimerContainer::iterator cur_it = m_timers.begin();
+        if (currentTime < cur_it->timeout)
             break; // no timer has expired
 
         if (0 == m_firstTimerInfo.id) {
-            m_firstTimerInfo = currentTimerInfo;
-        } else if (m_firstTimerInfo.id == currentTimerInfo.id) {
+            m_firstTimerInfo = *cur_it;
+        } else if (m_firstTimerInfo.id == cur_it->id) {
             // avoid sending the same timer multiple times
             break;
-        } else if (currentTimerInfo.interval <= m_firstTimerInfo.interval) {
-            m_firstTimerInfo = currentTimerInfo;
+        } else if (cur_it->interval <= m_firstTimerInfo.interval) {
+            m_firstTimerInfo = *cur_it;
         }
 
-        // remove from list
-        m_timers.pop_front();
-
         // determine next timeout time
-        calculateNextTimeout(currentTimerInfo, currentTime);
+        calculateNextTimeout(*cur_it, currentTime);
 
-        // reinsert timer
-        TimerContainer::iterator cur_it = timerInsert(currentTimerInfo);
-        IX_ASSERT(cur_it != m_timers.end());
-        if (cur_it->activateRef)
-            *(cur_it->activateRef) = &(*cur_it); // outer activation must follow the reinserted node
+        // Move the node itself, so an outer activation's tracker keeps pointing at it.
+        TimerContainer::iterator rest = cur_it;
+        ++rest;
+        m_timers.splice(timerPosition(cur_it->timeout, rest, m_timers.end()), m_timers, cur_it);
         if (cur_it->interval > 0)
             n_act++;
 

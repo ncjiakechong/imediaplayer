@@ -37,6 +37,7 @@ set(KERNEL_TEST_SOURCES
     kernel/test_ideadlinetimer.cpp
     kernel/test_icoreposix.cpp
     kernel/test_iwakeup.cpp
+    kernel/test_ipoll.cpp
 )
 
 set(THREAD_TEST_SOURCES

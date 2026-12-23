@@ -285,17 +285,22 @@ void iINCContext::doClose(State state, bool sayByebye, xint32 errorCode, xuint32
 
     // Cleanup protocol - delete directly instead of deleteLater
     // since IO thread has exited and can't process deleteLater events
-    if (m_connection) {
-        iObject::disconnect(m_connection, IX_NULLPTR, this, IX_NULLPTR);
-        m_connection->moveToThread(iThread::currentThread());
-        if (sayByebye) {
-            m_connection->byebye(errorCode, false);
-        } else {
+    if (iINCConnection* const connection = m_connection) {
+        iObject::disconnect(connection, IX_NULLPTR, this, IX_NULLPTR);
+        connection->moveToThread(iThread::currentThread());
+        if (answer) {
             // The server closes once it has the answer
-            if (answer) m_connection->sendMessage(iINCMessage(INC_MSG_BYEBYE_ACK, m_connection->connectionId(), answer));
-            m_connection->close();
+            connection->sendMessage(iINCMessage(INC_MSG_BYEBYE_ACK, connection->connectionId(), answer));
+            connection->close();
+        } else if (sayByebye) {
+            connection->byebye(errorCode, false);
+        } else {
+            connection->close();
         }
-        m_connection->deleteLater();
+
+        // A completion callback that called close() has finished the job, and may have reconnected.
+        if (m_connection != connection) return;
+        connection->deleteLater();
         m_connection = IX_NULLPTR;
     }
 

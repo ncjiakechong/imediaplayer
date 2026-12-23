@@ -82,21 +82,18 @@ static bool interfaceForAddress(const struct sockaddr* addr, char* out, xsizetyp
 class iRtpEventSource : public iEventSource
 {
 public:
-    iRtpEventSource(iRtpDevice* device, int priority = IX_PRIORITY_IO)
+    iRtpEventSource(iRtpDevice* device, int priority = IX_PRIORITY_DEFAULT)
         : iEventSource(iLatin1StringView("iRtpEventSource"), priority)
         , m_device(device)
         , m_monitorEvents(0)
     {
-        m_pollFd.fd = -1;
-        m_pollFd.events = 0;
-        m_pollFd.revents = 0;
         if (m_device && m_device->socketDescriptor() >= 0) {
-            m_pollFd.fd = m_device->socketDescriptor();
+            m_pollFd.pfd.fd = m_device->socketDescriptor();
         }
     }
 
     ~iRtpEventSource() {
-        if (m_pollFd.events) {
+        if (m_pollFd.pfd.events) {
             removePoll(&m_pollFd);
         }
     }
@@ -110,28 +107,21 @@ public:
         if (write) newEvents |= IX_IO_OUT;
 
         m_monitorEvents = newEvents;
-        if (!newEvents && m_pollFd.events) {
+        if (!newEvents && m_pollFd.pfd.events) {
             removePoll(&m_pollFd);
-            m_pollFd.events = 0;
+            m_pollFd.pfd.events = 0;
             return;
         }
-        if (!m_pollFd.events && newEvents) {
-            m_pollFd.events = newEvents;
+        if (!m_pollFd.pfd.events && newEvents) {
+            m_pollFd.pfd.events = newEvents;
             addPoll(&m_pollFd);
             return;
         }
-        if (newEvents == m_pollFd.events) {
+        if (newEvents == m_pollFd.pfd.events) {
             return;
         }
-        m_pollFd.events = newEvents;
+        m_pollFd.pfd.events = newEvents;
         updatePoll(&m_pollFd);
-    }
-
-    bool prepare(xint64* timeout) IX_OVERRIDE { IX_UNUSED(timeout); return false; }
-
-    bool check() IX_OVERRIDE {
-        bool hasError = (m_pollFd.revents & (IX_IO_ERR | IX_IO_HUP)) != 0;
-        return (m_pollFd.revents & m_pollFd.events) || hasError;
     }
 
     bool dispatch() IX_OVERRIDE {
@@ -143,10 +133,10 @@ public:
             return true;
         }
 
-        bool readReady  = (m_pollFd.revents & IX_IO_IN) != 0;
-        bool writeReady = (m_pollFd.revents & IX_IO_OUT) != 0;
-        bool hasError   = (m_pollFd.revents & IX_IO_ERR) != 0;
-        m_pollFd.revents = 0;
+        bool readReady  = (m_pollFd.pfd.revents & IX_IO_IN) != 0;
+        bool writeReady = (m_pollFd.pfd.revents & IX_IO_OUT) != 0;
+        bool hasError   = (m_pollFd.pfd.revents & IX_IO_ERR) != 0;
+        m_pollFd.pfd.revents = 0;
 
         if (readReady) {
             rtp->processRx();
@@ -157,7 +147,7 @@ public:
             if (!m_device) return true;
         }
         if (hasError) {
-            ilog_debug("[", rtp->peerAddress(), "] RTP socket error fd:", m_pollFd.fd);
+            ilog_debug("[", rtp->peerAddress(), "] RTP socket error fd:", m_pollFd.pfd.fd);
             IEMIT rtp->errorOccurred(INC_ERROR_CHANNEL);
             return false;
         }

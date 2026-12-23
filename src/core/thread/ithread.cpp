@@ -8,14 +8,18 @@
 /// @author  ncjiakechong@gmail.com
 /////////////////////////////////////////////////////////////////
 
+#include <memory>
+#include <algorithm>
+
 #include "core/thread/ithread.h"
+#include "core/kernel/icoreapplication.h"
 #include "core/kernel/ideadlinetimer.h"
 #include "core/kernel/ieventloop.h"
 #include "core/kernel/ievent.h"
 #include "core/kernel/iobject.h"
 #include "core/kernel/ieventdispatcher.h"
-#include "core/io/ilog.h"
 #include "thread/ithread_p.h"
+#include "core/io/ilog.h"
 
 #define ILOG_TAG "ix_core"
 
@@ -30,6 +34,8 @@ iThreadData::iThreadData(int initialRefCount)
     , postEventList(this)
     , canWait(1)
     , m_ref(initialRefCount)
+    , m_stopped(true)
+    , m_adoptions(0)
     , m_dispatcherUsers(0)
 {}
 
@@ -67,9 +73,7 @@ void iThreadData::interruptDispatcher()
 
 void iThreadData::destroyDispatcher()
 {
-    iEventDispatcher* eventDispatcher = dispatcher.load();
-    while (eventDispatcher && !dispatcher.testAndSet(eventDispatcher, IX_NULLPTR))
-        eventDispatcher = dispatcher.load();
+    iEventDispatcher* eventDispatcher = dispatcher.exchange(IX_NULLPTR);
     if (!eventDispatcher)
         return;
 
@@ -80,25 +84,111 @@ void iThreadData::destroyDispatcher()
     delete eventDispatcher;
 }
 
+void iThreadData::ownerStarted()
+{
+    IX_ASSERT(m_stopped);
+    m_stopped = false;
+}
+
+bool iThreadData::beginAdoption(iObject* root)
+{
+    // Serialize with other adopters and iThread::start(). Confirm this thread
+    // has stopped before reading non-atomic tree links such as root->m_parent.
+    iMutex::ScopedLock lock(ownership);
+    if (!m_stopped || root->m_threadData.load() != this)
+        return false;
+    if (root->m_postState.value() & (Closing | Moving | PreparingMove))
+        return false;
+    if (root->m_parent) {
+        lock.unlock();
+        ilog_warn("Cannot move objects with a parent");
+        return false;
+    }
+
+    ++m_adoptions;
+    root->m_postState += PreparingMove;
+    return true;
+}
+
+void iThreadData::waitForAdoptions()
+{
+    // start() has already closed admission. Do not hold iThread::m_mutex
+    // here: a ThreadChange callback on the adopter may query this thread.
+    iMutex::ScopedLock lock(ownership);
+    while (m_adoptions)
+        m_adoptionDone.wait(ownership, -1);
+}
+
+void iThreadData::endAdoption()
+{
+    iMutex::ScopedLock lock(ownership);
+    if (!--m_adoptions)
+        m_adoptionDone.broadcast();
+}
+
+static bool matchReceiver(const iObject* candidate, const void* target)
+{
+    return candidate == target;
+}
+
+iEvent* iThreadData::takePostedEvents(iObject* receiver)
+{
+    if (!receiver)
+        return IX_NULLPTR;
+    if (this == current(false))
+        return postEventList.take(matchReceiver, receiver);
+
+    // After wait(), different threads can still adopt or destroy different
+    // objects on this same queue. A restart waits for any existing adopters.
+    iMutex::ScopedLock lock(ownership);
+    if (!m_stopped && !m_adoptions) {
+        ilog_warn("Cannot remove posted events for objects in another thread");
+        return IX_NULLPTR;
+    }
+    return postEventList.take(matchReceiver, receiver);
+}
+
+void iThreadData::finishPostedEvents()
+{
+    do {
+        iCoreApplication::dispatchPostedEvents(IX_NULLPTR, iEvent::DeferredDelete);
+    } while (postEventList.hasPendingDeletesAtExit());
+
+    iMutex::ScopedLock lock(ownership);
+    m_stopped = true;
+}
+
+bool iPostEventList::hasPendingDeletesAtExit() const
+{
+    // A nested take() may have drained a late deletion past the last frame's
+    // boundary. The sweep summarized the entire queued tier, including it.
+    if (m_hasZeroLevelDeferred || m_maxDeferredLevel)
+        return true;
+
+    // Only this consumer can unlink nodes. Publishers can prepend but never
+    // change the chain we captured. Do not chase an ordinary post flood.
+    for (iEvent* e = m_intake.load(); e; e = e->m_next) {
+        if (e->type() == iEvent::DeferredDelete)
+            return true;
+    }
+    return false;
+}
+
 iPostEventList::iPostEventList(iThreadData* owner)
-    : recursion(0)
-    , startOffset(0)
-    , insertionOffset(0)
-    , m_owner(owner)
+    : m_owner(owner)
+    , m_protectedLast(m_queued.end())
+    , m_maxDeferredLevel(0)
+    , m_hasZeroLevelDeferred(false)
 {}
 
 iPostEventList::~iPostEventList()
 {
-    iEvent* head = m_intake.load();
-    while (IX_NULLPTR != head && !m_intake.testAndSet(head, IX_NULLPTR))
-        head = m_intake.load();
-
+    // At thread-data teardown only the events are ours. Their receivers may be gone.
+    iEvent* head = m_intake.exchange(IX_NULLPTR);
     while (IX_NULLPTR != head) {
         iEvent* event = head;
         head = event->m_next;
-
-        iObject* receiver = event->m_receiver;
-        if (receiver) --receiver->m_postedEvents;
+        event->m_posted = false;
         delete event;
     }
 
@@ -108,116 +198,206 @@ iPostEventList::~iPostEventList()
         if (IX_NULLPTR == event)
             continue;
 
-        iObject* receiver = event->m_receiver;
-        if (receiver) --receiver->m_postedEvents;
+        event->m_posted = false;
         delete event;
     }
 }
 
-void iPostEventList::pushOne(iEvent* event)
+iEvent* iPostEventList::reverse(iEvent* head)
 {
-    iEvent* head = IX_NULLPTR;
-    do {
-        head = m_intake.load();
-        event->m_next = head;
-    } while (!m_intake.testAndSet(head, event));
+    iEvent* result = IX_NULLPTR;
+    while (head) {
+        iEvent* next = head->m_next;
+        head->m_next = result;
+        result = head;
+        head = next;
+    }
+    return result;
 }
 
-void iPostEventList::push(iEvent* events)
+bool iPostEventList::pushChain(iEvent* events)
 {
-    if (events == IX_NULLPTR)
-        return;
+    if (!events)
+        return false;
 
-    while (IX_NULLPTR != events) {
-        iEvent* et = events;
-        events = et->m_next;
-        pushOne(et);
+    // take() returns oldest first. Publish the entire batch in stack order,
+    // changing only its tail on retries. A single post needs no reversal.
+    iEvent* tail = events;
+    iEvent* first = events->m_next ? reverse(events) : events;
+    for (;;) {
+        iEvent* head = m_intake.load();
+        tail->m_next = head;
+        if (m_intake.testAndSet(head, first))
+            break;
     }
 
-    while (!m_owner->canWait.testAndSet(1, 0)) {
-        if (0 == m_owner->canWait.value()) return;
-    }
+    // Publish before testing canWait. The consumer rechecks the intake after
+    // arming it, so an active batch only needs a load here.
+    return m_owner->canWait.value() && m_owner->canWait.testAndSet(1, 0);
+}
 
-    m_owner->wakeUpDispatcher();
+bool iPostEventList::higherPriority(const iEvent* a, const iEvent* b)
+{
+    return a->m_priority > b->m_priority;
 }
 
 void iPostEventList::drain()
 {
-    iEvent* head = m_intake.load();
-    while (IX_NULLPTR != head && !m_intake.testAndSet(head, IX_NULLPTR))
-        head = m_intake.load();
+    if (intakeEmpty())
+        return;
 
-    // producers prepend, so reverse the batch in place to restore posting order
-    iEvent* ordered = IX_NULLPTR;
-    while (IX_NULLPTR != head) {
-        iEvent* next = head->m_next;
-        head->m_next = ordered;
-        ordered = head;
-        head = next;
-    }
-
+    List batch;
+    bool sorted = true;
+    iEvent* ordered = reverse(m_intake.exchange(IX_NULLPTR));
     while (IX_NULLPTR != ordered) {
         iEvent* event = ordered;
         ordered = event->m_next;
         event->m_next = IX_NULLPTR;
 
-        enqueue(event);
+        if (!batch.empty() && higherPriority(event, batch.back()))
+            sorted = false;
+        batch.push_back(event);
     }
+
+    if (suffixBegin() != m_queued.end() && higherPriority(batch.front(), m_queued.back()))
+        sorted = false;
+    m_queued.splice(m_queued.end(), batch);
+    if (!sorted)
+        sortSuffix();
 }
 
-void iPostEventList::enqueue(iEvent* event)
+// Stable, so equal priorities keep posting order. Nodes are relinked in place:
+// the protected prefix and every frame's cursor stay valid.
+void iPostEventList::sortSuffix()
 {
-    const int priority = event->m_priority;
-    if (m_queued.empty() || (insertionOffset >= size())
-        || (IX_NULLPTR != m_queued.back() && m_queued.back()->m_priority >= priority)) {
-        // optimization: we can simply append if the last event in
-        // the queue has higher or equal priority
-        m_queued.push_back(event);
-        return;
-    }
-
-    // insert event in descending priority order, after every entry of equal or higher
-    // priority, never before insertionOffset. Tombstones carry no priority, so they are
-    // simply skipped.
-    iterator it = m_queued.begin();
-    std::advance(it, insertionOffset);
-    while (it != m_queued.end() && (IX_NULLPTR == *it || (*it)->m_priority >= priority))
-        ++it;
-
-    m_queued.insert(it, event);
+    List suffix;
+    suffix.splice(suffix.end(), m_queued, suffixBegin(), m_queued.end());
+    suffix.sort(higherPriority);
+    m_queued.splice(m_queued.end(), suffix);
 }
 
-iEvent* iPostEventList::take(iObject* receiver, int eventType)
+iPostEventList::DispatchFrame::DispatchFrame(iPostEventList& queue)
+    : m_queue(queue)
+    , m_previousLast(queue.m_protectedLast)
+    , m_next(queue.m_queued.end())
+{
+    // A migrated batch is linked only after all affinities are installed.
+    // Acquiring the intake is sufficient, even on an already running target.
+    m_queue.drain();
+    if (!m_queue.m_queued.empty()) {
+        m_queue.m_protectedLast = std::prev(m_queue.m_queued.end());
+        m_next = m_queue.m_queued.begin();
+    }
+}
+
+iPostEventList::DispatchFrame::~DispatchFrame()
+{
+    m_queue.m_protectedLast = m_previousLast;
+    m_queue.sweep();
+}
+
+iEvent* iPostEventList::DispatchFrame::next(iObject* receiver, int eventType)
+{
+    while (m_next != m_queue.m_queued.end()) {
+        iterator current = m_next;
+        m_next = (current == m_queue.m_protectedLast) ? m_queue.m_queued.end() : std::next(current);
+        iEvent*& slot = *current;
+        iEvent* event = slot;
+        if (!event || (receiver && event->m_receiver != receiver)
+            || (eventType && eventType != event->type()))
+            continue;
+
+        if (event->type() == iEvent::DeferredDelete) {
+            const iDeferredDeleteEvent* deletion = static_cast<iDeferredDeleteEvent*>(event);
+            const iThreadData* owner = m_queue.m_owner;
+            const int posted = deletion->loopLevel() + deletion->scopeLevel();
+            const int currentDepth = owner->loopLevel + owner->scopeLevel;
+            // Leave blocked deletions in place. An explicit flush may also
+            // deliver at the same depth; a normal pass must wait for unwinding.
+            if (!deferredDeleteReady(posted, !deletion->loopLevel(), owner->loopLevel, currentDepth)
+                && !(eventType == iEvent::DeferredDelete && posted == currentDepth))
+                continue;
+        }
+
+        // Retire before calling out: a nested frame must not see this event again.
+        slot = IX_NULLPTR;
+        return event;
+    }
+    return IX_NULLPTR;
+}
+
+iEvent* iPostEventList::take(ReceiverPredicate match, const void* ctx)
+{
+    if (!match)
+        return IX_NULLPTR;
+    drain();
+    return sweep(match, ctx);
+}
+
+// Both dispatch and take() change the set of pending events. Rebuild the wait
+// predicate from survivors in the same pass that removes the consumed slots.
+iEvent* iPostEventList::sweep(ReceiverPredicate match, const void* ctx)
 {
     iEvent* head = IX_NULLPTR;
     iEvent** tail = &head;
+    const iEvent* previous = IX_NULLPTR;
+    bool sorted = true;
+    bool canWait = true;
+    m_maxDeferredLevel = 0;
+    m_hasZeroLevelDeferred = false;
 
-    iterator it = m_queued.begin();
-    while (it != m_queued.end()) {
+    bool protectedSlot = (m_protectedLast != m_queued.end());
+    for (iterator it = m_queued.begin(); it != m_queued.end(); ) {
+        const bool isProtected = protectedSlot;
+        if (isProtected && it == m_protectedLast)
+            protectedSlot = false;
+
         iEvent* event = *it;
-        if (IX_NULLPTR == event || event->m_receiver != receiver) {
-            ++it;
-            continue;
-        }
-
-        if (iEvent::None != eventType && event->type() != eventType) {
-            ++it;
-            continue;
-        }
-
-        // chained in queue order, so push() republishes them in posting order
-        event->m_next = IX_NULLPTR;
-        *tail = event;
-        tail = &event->m_next;
-
-        if (recursion) {
-            // an outer dispatchPostedEvents() still holds iterators into this list
+        if (event && match && match(event->m_receiver, ctx)) {
+            // Keep delivery order for cancellation and for pushChain() on migration.
+            event->m_next = IX_NULLPTR;
+            *tail = event;
+            tail = &event->m_next;
             *it = IX_NULLPTR;
-            ++it;
+            event = IX_NULLPTR;
+        }
+
+        if (!event) {
+            if (isProtected)
+                ++it;
+            else
+                it = m_queued.erase(it);
             continue;
         }
 
-        it = m_queued.erase(it);
+        if (!isProtected) {
+            if (previous && higherPriority(event, previous))
+                sorted = false;
+            previous = event;
+        }
+
+        if (event->type() == iEvent::DeferredDelete) {
+            const iDeferredDeleteEvent* deletion = static_cast<iDeferredDeleteEvent*>(event);
+            m_maxDeferredLevel = std::max(m_maxDeferredLevel, deletion->loopLevel() + deletion->scopeLevel());
+            m_hasZeroLevelDeferred |= deletion->loopLevel() == 0;
+        } else {
+            canWait = false;
+        }
+        ++it;
+    }
+
+    // A frame releases its prefix in front of what nested drains appended.
+    // Each part is sorted, their join may not be.
+    if (!sorted)
+        sortSuffix();
+
+    // Never take an already armed wakeup from a publisher: take() can run
+    // after the dispatcher has decided to sleep. Only an active consumer
+    // needs to rearm and check for a post that saw the old zero.
+    if (canWait && !m_owner->canWait.value()) {
+        m_owner->canWait = 1;
+        if (!intakeEmpty())
+            m_owner->canWait = 0;
     }
 
     return head;
@@ -311,6 +491,10 @@ iThread::iThread(iThreadData* data, iObject *parent)
         m_data = new iThreadData();
 
     m_running = m_data->isAdopted;
+    if (m_running) {
+        iMutex::ScopedLock lock(m_data->ownership);
+        m_data->ownerStarted();
+    }
     m_data->thread = this;
     moveToThread(this);
     setParent(parent);
@@ -422,13 +606,18 @@ void iThread::start(Priority pri)
     if (m_running)
         return;
 
+    // Serialize with adoption. The entry point takes m_mutex before running,
+    // so a failed native start never closes adoption admission.
+    iMutex::ScopedLock ownership(m_data->ownership);
     m_running = true;
     m_finished = false;
     m_returnCode = 0;
     m_exited = false;
     m_priority = pri;
 
-    if (!m_impl->start()) {
+    if (m_impl->start()) {
+        m_data->ownerStarted();
+    } else {
         ilog_warn("Thread creation error");
         m_running = false;
         m_finished = false;
@@ -438,23 +627,20 @@ void iThread::start(Priority pri)
 
 int iThread::exec()
 {
-    {
-        iMutex::ScopedLock lock(m_mutex);
-        m_data->quitNow = false;
-        if (m_exited) {
-            m_exited = false;
-            return m_returnCode;
-        }
+    iMutex::ScopedLock lock(m_mutex);
+    m_data->quitNow = false;
+    if (m_exited) {
+        m_exited = false;
+        return m_returnCode;
     }
+    lock.unlock();
 
     iEventLoop loop;
     int returnCode = loop.exec();
 
-    {
-        iMutex::ScopedLock lock(m_mutex);
-        m_exited = false;
-        m_returnCode = -1;
-    }
+    lock.relock();
+    m_exited = false;
+    m_returnCode = -1;
 
     return returnCode;
 }

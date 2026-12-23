@@ -23,7 +23,10 @@ typedef enum
 {
   IX_EVENT_SOURCE_READY = 1 << 0,
   IX_EVENT_SOURCE_CAN_RECURSE = 1 << 1,
-  IX_EVENT_SOURCE_BLOCKED = 1 << 2
+  IX_EVENT_SOURCE_BLOCKED = 1 << 2,
+  IX_EVENT_SOURCE_DEFAULT_CHECK = 1 << 3,
+  IX_EVENT_SOURCE_DEFAULT_PREPARE = 1 << 4,
+  IX_EVENT_SOURCE_DEFAULT_MASK = IX_EVENT_SOURCE_DEFAULT_CHECK | IX_EVENT_SOURCE_DEFAULT_PREPARE
 } iEventSourceFlags;
 
 /// Well-known priority levels for event sources.
@@ -31,8 +34,8 @@ typedef enum
 enum iEventSourcePriority
 {
     IX_PRIORITY_HIGH        = -100,   ///< High priority (e.g. urgent signals)
-    IX_PRIORITY_DEFAULT     = 0,      ///< Default priority (timers, posted events)
-    IX_PRIORITY_IO          = 100,    ///< I/O sources (TCP, UDP, Unix socket)
+    IX_PRIORITY_DEFAULT     = 0,      ///< Default priority (timers, posted events, INC transports)
+    IX_PRIORITY_IO          = 100,    ///< Behind posted events and timers: such sources wait while those keep firing
     IX_PRIORITY_LOW         = 200     ///< Low priority (idle tasks)
 };
 
@@ -46,6 +49,8 @@ public:
     int attach(iEventDispatcher* dispatcher);
     int detach();
 
+    /// The iPollFD stays owned by the caller (usually a member of the derived source). It must outlive its
+    /// registration, and be removed (removePoll() or detach()) before its fd is closed.
     int addPoll(iPollFD* fd);
     int removePoll(iPollFD* fd);
     int updatePoll(iPollFD* fd);
@@ -54,7 +59,7 @@ public:
     int priority() const { return m_priority; }
 
     int flags() const { return m_flags; }
-    void setFlags(int flags) { m_flags = flags; }
+    void setFlags(int flags) { m_flags = (m_flags & IX_EVENT_SOURCE_DEFAULT_MASK) | (flags & ~IX_EVENT_SOURCE_DEFAULT_MASK); }
 
     iLatin1StringView name() const { return m_name; }
     iEventDispatcher* dispatcher() const { return m_dispatcher; }
@@ -77,6 +82,11 @@ public:
      * should return %TRUE if it is ready to be dispatched. Note that some
      * time may have passed since the previous prepare function was called,
      * so the source should be checked again here.
+     *
+     * The default implementation reports readiness when any registered poll
+     * descriptor has pending events. A source that overrides neither prepare()
+     * nor check() is driven directly from its poll descriptors by the generic
+     * dispatcher once discovered on its first iteration.
      */
     bool detectableCheck();
 
@@ -92,12 +102,12 @@ protected:
     iEventSource(iLatin1StringView name, int priority);
     virtual ~iEventSource();
 
+private:
     /// to handle prepare/check/dispatch for derived classes
     virtual bool prepare(xint64 *timeout_);
     virtual bool check();
     virtual bool dispatch();
 
-private:
     iLatin1StringView m_name;
     iAtomicCounter<int> m_refCount;
     int m_priority;

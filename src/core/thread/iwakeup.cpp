@@ -52,8 +52,8 @@ iWakeup::~iWakeup()
 
 void iWakeup::getPollfd(iPollFD* fd) const
 {
-    fd->fd = m_fds[0];
-    fd->events = IX_IO_IN;
+    fd->pfd.fd = m_fds[0];
+    fd->pfd.events = IX_IO_IN;
 }
 
 void iWakeup::signal()
@@ -110,8 +110,8 @@ iWakeup::~iWakeup()
 
 void iWakeup::getPollfd(iPollFD* fd) const
 {
-    fd->fd = m_fds[0];
-    fd->events = IX_IO_IN;
+    fd->pfd.fd = m_fds[0];
+    fd->pfd.events = IX_IO_IN;
 }
 
 void iWakeup::signal()

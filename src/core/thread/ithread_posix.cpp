@@ -33,19 +33,24 @@ namespace iShell {
 
 static pthread_once_t current_thread_data_once = PTHREAD_ONCE_INIT;
 static pthread_key_t current_thread_data_key;
+static thread_local iThreadData *current_thread_data = IX_NULLPTR;
 
 static void destroy_current_thread_data(void *p)
 {
     // POSIX says the value in our key is set to zero before calling
     // this destructor function, so we need to set it back to the
     // right value...
-    pthread_setspecific(current_thread_data_key, p);
     iThreadData *data = static_cast<iThreadData *>(p);
+    current_thread_data = data;
+    pthread_setspecific(current_thread_data_key, p);
+    if (data->isAdopted)
+        data->finishPostedEvents();
     data->deref();
 
     // ... but we must reset it to zero before returning so we aren't
     // called again (POSIX allows implementations to call destructor
     // functions repeatedly until all values are zero)
+    current_thread_data = IX_NULLPTR;
     pthread_setspecific(current_thread_data_key, IX_NULLPTR);
 }
 
@@ -86,20 +91,22 @@ protected:
 };
 
 // Utility functions for getting, setting and clearing thread specific data.
+// Reading hits thread_local directly; pthread_key_t handles exit teardown.
 static iThreadData *get_thread_data()
 {
-    pthread_once(&current_thread_data_once, create_current_thread_data_key);
-    return static_cast<iThreadData *>(pthread_getspecific(current_thread_data_key));
+    return current_thread_data;
 }
 
 static void set_thread_data(iThreadData *data)
 {
+    current_thread_data = data;
     pthread_once(&current_thread_data_once, create_current_thread_data_key);
     pthread_setspecific(current_thread_data_key, data);
 }
 
 static void clear_thread_data()
 {
+    current_thread_data = IX_NULLPTR;
     pthread_once(&current_thread_data_once, create_current_thread_data_key);
     pthread_setspecific(current_thread_data_key, IX_NULLPTR);
 }
@@ -214,6 +221,7 @@ void iThreadImpl::internalThreadFunc()
         data->ref();
     }
 
+    data->waitForAdoptions();
     if (IX_NULLPTR == data->dispatcher.load())
         data->dispatcher = iCoreApplication::createEventDispatcher();
 
@@ -240,7 +248,7 @@ void iThreadImpl::internalThreadFunc()
         iThreadStorageData::finish((void**)&data->tls);
 
         data->destroyDispatcher();
-        iCoreApplication::dispatchPostedEvents(IX_NULLPTR, iEvent::DeferredDelete);
+        data->finishPostedEvents();
         thread->m_mutex.lock();
 
         thread->m_running = false;

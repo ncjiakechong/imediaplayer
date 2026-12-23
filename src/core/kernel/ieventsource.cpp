@@ -28,8 +28,12 @@ iEventSource::iEventSource(iLatin1StringView name, int priority)
 
 iEventSource::~iEventSource()
 {
-    if (m_dispatcher)
+    if (m_dispatcher) {
+        // An attached source is referenced by its dispatcher, so it is being deleted directly:
+        // the iPollFD members of the derived class are already destroyed at this point.
+        ilog_warn("source ", m_name, " destroyed while attached");
         detach();
+    }
 }
 
 bool iEventSource::ref()
@@ -73,6 +77,7 @@ int iEventSource::attach(iEventDispatcher* dispatcher)
         return -1;
     }
 
+    m_flags &= ~IX_EVENT_SOURCE_READY;
     m_dispatcher = dispatcher;
     for (std::list<iPollFD*>::const_iterator it = m_pollFds.begin(); it != m_pollFds.end(); ++it) {
         dispatcher->addPoll(*it, this);
@@ -95,6 +100,7 @@ int iEventSource::detach()
     // removeEventSource() may drop the last reference, so finish with this first.
     iEventDispatcher* dispatcher = m_dispatcher;
     m_dispatcher = IX_NULLPTR;
+    m_flags &= ~IX_EVENT_SOURCE_READY;
     if (dispatcher->removeEventSource(this) < 0) {
         m_dispatcher = dispatcher;
         return -1;
@@ -144,10 +150,21 @@ void iEventSource::pollIterate(void (*fn)(iPollFD*, void*), void* userdata) cons
 }
 
 bool iEventSource::prepare(xint64*)
-{ return false; }
+{
+    m_flags |= IX_EVENT_SOURCE_DEFAULT_PREPARE;
+    return false;
+}
 
 bool iEventSource::check()
-{ return false; }
+{
+    m_flags |= IX_EVENT_SOURCE_DEFAULT_CHECK;
+    for (std::list<iPollFD*>::const_iterator it = m_pollFds.begin(); it != m_pollFds.end(); ++it) {
+        const struct pollfd& pfd = (*it)->pfd;
+        if (pfd.revents & (pfd.events | IX_IO_ERR | IX_IO_HUP))
+            return true;
+    }
+    return false;
+}
 
 bool iEventSource::dispatch()
 { return true; }

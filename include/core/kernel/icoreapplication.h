@@ -52,6 +52,9 @@ protected:
     virtual bool event(iEvent *) IX_OVERRIDE;
     virtual bool notify(iObject *, iEvent *);
 
+    // Hook for compressing application-specific events when the receiver already
+    // has posted events. Quit and DeferredDelete are coalesced atomically in
+    // postEvent() before this hook runs; the base implementation returns false.
     virtual bool compressEvent(iEvent *, iObject *receiver);
     virtual iEventDispatcher* doCreateEventDispatcher() const;
 

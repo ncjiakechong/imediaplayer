@@ -30,12 +30,21 @@ struct GTimerSource
     bool runWithIdlePriority;
 };
 
+static inline gint timeoutNsToGintMs(xint64 timeout)
+{
+    if (timeout < 0)
+        return -1;
+    const xint64 maxMs = static_cast<xint64>(G_MAXINT);
+    if (timeout >= maxMs * (1000LL * 1000LL))
+        return G_MAXINT;
+    return static_cast<gint>((timeout + 999999LL) / (1000LL * 1000LL));
+}
+
 static gboolean timerSourcePrepareHelper(GTimerSource *src, gint *timeout)
 {
     xint64 __dummy_timeout = -1;
     if (src->timerList.timerWait(__dummy_timeout)) {
-        xint64 ms = (__dummy_timeout + 999999LL) / (1000LL * 1000LL);
-        *timeout = (ms > (xint64)G_MAXINT) ? G_MAXINT : (gint)ms;
+        *timeout = timeoutNsToGintMs(__dummy_timeout);
     } else {
         *timeout = -1;
     }
@@ -196,7 +205,7 @@ static gboolean eventSourceWrapperPrepare(GSource *s, gint *timeout)
     imp->ref();
     bool ret = imp->detectablePrepare(&timeout_wrapper);
     imp->deref();
-    *timeout = (timeout_wrapper >= 0) ? (gint)((timeout_wrapper + 999999LL) / (1000LL * 1000LL)) : -1;
+    *timeout = timeoutNsToGintMs(timeout_wrapper);
     return ret;
 }
 
@@ -238,6 +247,7 @@ static GSourceFuncs eventSourceWrapperFuncs = {
 
 iEventDispatcher_Glib::iEventDispatcher_Glib(iObject *parent)
     : iEventDispatcher(parent)
+    , m_interrupted(0)
     , m_mainContext(IX_NULLPTR)
     , m_postEventSource(IX_NULLPTR)
     , m_timerSource(IX_NULLPTR)
@@ -254,6 +264,8 @@ iEventDispatcher_Glib::iEventDispatcher_Glib(iObject *parent)
     #if GLIB_CHECK_VERSION (2, 22, 0)
     g_main_context_push_thread_default (m_mainContext);
     #endif
+
+    m_wakeup.getPollfd(&m_wakeUpRec);
 
     // setup post event source
     m_postEventSource = reinterpret_cast<GPostEventSource *>(g_source_new(&postEventSourceFuncs,
@@ -315,9 +327,14 @@ iEventDispatcher_Glib::~iEventDispatcher_Glib()
 
 bool iEventDispatcher_Glib::processEvents(iEventLoop::ProcessEventsFlags flags, int maxPriority)
 {
-    bool result = false;
+    const auto takeInterrupt = [this] {
+        return m_interrupted.value() && m_interrupted.testAndSet(1, 0);
+    };
     const bool canWait = (flags & iEventLoop::WaitForMoreEvents);
+    if (takeInterrupt() && canWait)
+        return false;
 
+    bool result = false;
     if (!(flags & iEventLoop::EventLoopExec)) {
         // force timers to be sent at normal priority
         m_timerSource->runWithIdlePriority = false;
@@ -352,78 +369,48 @@ bool iEventDispatcher_Glib::processEvents(iEventLoop::ProcessEventsFlags flags, 
             m_pollFds.resize(n_fds);
         }
 
-        if (!canWait)
+        if (!canWait || m_interrupted.value())
             timeout = 0;
 
-        // Phase 3: Poll
-        GPollFunc poll_func = g_main_context_get_poll_func(m_mainContext);
-        poll_func(m_pollFds.data(), static_cast<guint>(n_fds), timeout);
+        // A priority cutoff can exclude GLib's own wakeup fd. Append ours only
+        // to this poll, so a native GLib loop never has to drain it.
+        const bool pollInterrupt = timeout != 0 && effective_priority < G_PRIORITY_DEFAULT;
+        if (pollInterrupt) {
+            if (m_pollFds.size() == static_cast<size_t>(n_fds))
+                m_pollFds.resize(n_fds + 1);
+            m_pollFds[n_fds] = { m_wakeUpRec.pfd.fd, G_IO_IN, 0 };
+        }
 
-        // Phase 4: Check & Dispatch
+        GPollFunc poll_func = g_main_context_get_poll_func(m_mainContext);
+        poll_func(m_pollFds.data(), static_cast<guint>(n_fds) + pollInterrupt, timeout);
+        if (pollInterrupt && m_pollFds[n_fds].revents)
+            m_wakeup.acknowledge();
+
+        // GLib only checks the descriptors returned by its query.
         if (g_main_context_check(m_mainContext, effective_priority, m_pollFds.data(), n_fds)) {
             g_main_context_dispatch(m_mainContext);
             result = true;
         }
 
         g_main_context_release(m_mainContext);
-    } while (!result && canWait);
+    } while (!takeInterrupt() && !result && canWait);
 
     return result;
 }
 
-void iEventDispatcher_Glib::reregisterTimer(int timerId, xint64 interval, TimerType timerType, iObject *object, xintptr userdata)
-{
-    if (timerId < 1 || interval < 0 || !object) {
-        ilog_warn("invalid arguments");
-        return;
-    } else if (object->thread() != thread() || thread() != iThread::currentThread()) {
-        ilog_warn("timers cannot be started from another thread");
-        return;
-    }
+void iEventDispatcher_Glib::registerTimer(int timerId, xint64 interval, TimerType timerType, iObject *object, xintptr userdata)
+{ m_timerSource->timerList.registerTimer(timerId, interval, timerType, object, userdata); }
 
-    m_timerSource->timerList.registerTimer(timerId, interval, timerType, object, userdata);
-}
+void iEventDispatcher_Glib::unregisterTimer(int timerId)
+{ m_timerSource->timerList.unregisterTimer(timerId); }
 
-bool iEventDispatcher_Glib::unregisterTimer(int timerId)
-{
-    if (timerId < 1) {
-        ilog_warn("invalid argument");
-        return false;
-    } else if (thread() != iThread::currentThread()) {
-        ilog_warn("timers cannot be stopped from another thread");
-        return false;
-    }
-
-    return m_timerSource->timerList.unregisterTimer(timerId);
-}
-
-bool iEventDispatcher_Glib::unregisterTimers(iObject *object, bool releaseId)
-{
-    if (!object) {
-        ilog_warn("invalid argument");
-        return false;
-    } else if (object->thread() != thread() || thread() != iThread::currentThread()) {
-        ilog_warn("timers cannot be stopped from another thread");
-        return false;
-    }
-
-    return m_timerSource->timerList.unregisterTimers(object, releaseId);
-}
-
-std::list<iEventDispatcher::TimerInfo> iEventDispatcher_Glib::registeredTimers(iObject *object) const
-{
-    if (!object) {
-        ilog_warn("invalid argument");
-        return std::list<iEventDispatcher::TimerInfo>();
-    }
-
-    return m_timerSource->timerList.registeredTimers(object);
-}
+void iEventDispatcher_Glib::unregisterTimers(iObject *object)
+{ m_timerSource->timerList.unregisterTimers(object); }
 
 xint64 iEventDispatcher_Glib::remainingTimeNSecs(int timerId)
 {
-    if (timerId < 1) {
-        ilog_warn("invalid argument");
+    if (timerId <= 0) {
+        ilog_warn("invalid timer id");
         return -1;
     }
 
@@ -431,7 +418,11 @@ xint64 iEventDispatcher_Glib::remainingTimeNSecs(int timerId)
 }
 
 void iEventDispatcher_Glib::interrupt()
-{ wakeUp(); }
+{
+    m_interrupted = 1;
+    m_wakeup.signal();
+    g_main_context_wakeup(m_mainContext);
+}
 
 void iEventDispatcher_Glib::wakeUp()
 {
@@ -485,15 +476,15 @@ int iEventDispatcher_Glib::addPoll(iPollFD* fd, iEventSource* source)
     int priority = 0;
     if (source) priority = source->priority();
 
-    IX_COMPILER_VERIFY(sizeof(iPollFD) == sizeof(GPollFD));
-    g_main_context_add_poll(m_mainContext, reinterpret_cast<GPollFD*>(fd), priority);
+    IX_COMPILER_VERIFY(sizeof(struct pollfd) == sizeof(GPollFD));
+    g_main_context_add_poll(m_mainContext, reinterpret_cast<GPollFD*>(&fd->pfd), priority);
     return 0;
 }
 
 int iEventDispatcher_Glib::removePoll(iPollFD* fd, iEventSource*)
 {
-    IX_COMPILER_VERIFY(sizeof(iPollFD) == sizeof(GPollFD));
-    g_main_context_remove_poll(m_mainContext, reinterpret_cast<GPollFD*>(fd));
+    IX_COMPILER_VERIFY(sizeof(struct pollfd) == sizeof(GPollFD));
+    g_main_context_remove_poll(m_mainContext, reinterpret_cast<GPollFD*>(&fd->pfd));
     return 0;
 }
 
@@ -502,7 +493,7 @@ int iEventDispatcher_Glib::updatePoll(iPollFD* fd, iEventSource* source)
     int priority = 0;
     if (source) priority = source->priority();
 
-    GPollFD* gfd = reinterpret_cast<GPollFD*>(fd);
+    GPollFD* gfd = reinterpret_cast<GPollFD*>(&fd->pfd);
     g_main_context_remove_poll(m_mainContext, gfd);
     g_main_context_add_poll(m_mainContext, gfd, priority);
     return 0;

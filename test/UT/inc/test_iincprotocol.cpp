@@ -31,7 +31,10 @@
 #include <core/kernel/ieventdispatcher.h>
 #include <core/kernel/ieventloop.h>
 #include <core/thread/ithread.h>
+#include <core/thread/ithreadstorage.h>
 #include <core/thread/isemaphore.h>
+#include "thread/ithread_p.h"
+#include "thread/ieventdispatcher_generic.h"
 
 using namespace iShell;
 
@@ -177,7 +180,6 @@ protected:
         protocol = nullptr;
         device = nullptr;
 
-        // Process deferred deletions (iINCOperation::doFree uses iTimer::singleShot)
         if (iEventDispatcher::instance()) {
             iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
         }
@@ -196,6 +198,27 @@ public:
     void hold(iSemaphore* entered, iSemaphore* release) {
         entered->release();
         release->acquire();
+    }
+    void destroyProtocol(iINCProtocol* target, iSemaphore* done) {
+        delete target;
+        done->release();
+    }
+    void holdAndDestroyProtocol(iINCProtocol* target, iSemaphore* entered,
+                                iSemaphore* release, iSemaphore* done) {
+        entered->release();
+        release->acquire();
+        delete target;
+        done->release();
+    }
+    void countTimers(iObject* target, int* count) {
+        iEventDispatcher_generic* dispatcher = static_cast<iEventDispatcher_generic*>(iThread::currentThread()->eventDispatcher());
+        *count = dispatcher ? static_cast<int>(dispatcher->registeredTimers(target).size()) : -1;
+    }
+    void setTimeoutWhenReady(iSemaphore* entered, iSemaphore* ready,
+                             iSharedDataPointer<iINCOperation>* operation) {
+        entered->release();
+        ready->acquire();
+        (*operation)->setTimeout(25);
     }
 protected:
     void run() override { exec(); }
@@ -246,6 +269,31 @@ TEST_F(OperationRegression, CancellationCallbackCanDeleteProtocolWithPendingOper
     EXPECT_EQ(2, data.calls);
     for (int index = 0; index < 2; ++index)
         EXPECT_NE(iINCOperation::STATE_RUNNING, operations[index]->getState());
+}
+
+TEST_F(OperationRegression, QueuedCancellationCallbackCanDeleteProtocol)
+{
+    iSharedDataPointer<iINCOperation> cancelled =
+        protocol->sendMessage(iINCMessage(INC_MSG_PING, 1, protocol->nextSequence()));
+    iSharedDataPointer<iINCOperation> pending =
+        protocol->sendMessage(iINCMessage(INC_MSG_PING, 1, protocol->nextSequence()));
+    ASSERT_TRUE(cancelled);
+    ASSERT_TRUE(pending);
+    cancelled->setFinishedCallback([](iINCOperation* completed, void* data) {
+        EXPECT_EQ(iINCOperation::STATE_CANCELLED, completed->getState());
+        iINCProtocol** owner = static_cast<iINCProtocol**>(data);
+        iINCProtocol* target = *owner;
+        *owner = nullptr;
+        delete target;
+    }, &protocol);
+
+    cancelled->cancel();
+    ASSERT_NE(nullptr, protocol);
+    EXPECT_EQ(iINCOperation::STATE_RUNNING, cancelled->getState());
+    iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
+    EXPECT_EQ(nullptr, protocol);
+    EXPECT_EQ(iINCOperation::STATE_CANCELLED, cancelled->getState());
+    EXPECT_EQ(iINCOperation::STATE_CANCELLED, pending->getState());
 }
 
 /// Sends another request each time one finishes, as a sender keeping a window of requests in flight
@@ -370,15 +418,16 @@ TEST_F(OperationRegression, CallbackRegistrationRacesCompletionWithoutDuplicate)
         ASSERT_TRUE(operation);
         std::atomic<bool> start(false);
         std::atomic<int> calls(0);
-        std::thread completion([&]() {
+        operation->cancel();
+        std::thread registration([&]() {
             while (!start.load()) std::this_thread::yield();
-            operation->cancel();
+            operation->setFinishedCallback([](iINCOperation*, void* data) {
+                ++*static_cast<std::atomic<int>*>(data);
+            }, &calls);
         });
         start.store(true);
-        operation->setFinishedCallback([](iINCOperation*, void* data) {
-            ++*static_cast<std::atomic<int>*>(data);
-        }, &calls);
-        completion.join();
+        iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
+        registration.join();
         EXPECT_EQ(1, calls.load());
         operation->setFinishedCallback(nullptr);
         protocol->releaseOperation(operation.data());
@@ -417,16 +466,19 @@ TEST_F(OperationRegression, CallbackClearingRacesCompletion)
         iSharedDataPointer<iINCOperation> operation = protocol->sendMessage(request);
         ASSERT_TRUE(operation);
         operation->setFinishedCallback([](iINCOperation*, void* data) {
+            ASSERT_NE(nullptr, data);
             ++*static_cast<std::atomic<int>*>(data);
         }, &calls);
         std::atomic<bool> start(false);
-        std::thread completion([&]() {
+        operation->cancel();
+        std::thread clearing([&]() {
             while (!start.load()) std::this_thread::yield();
-            operation->cancel();
+            operation->setFinishedCallback(nullptr);
         });
         start.store(true);
-        operation->setFinishedCallback(nullptr);
-        completion.join();
+        iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
+        clearing.join();
+        EXPECT_EQ(iINCOperation::STATE_CANCELLED, operation->getState());
         EXPECT_LE(calls.load(), 1);
         protocol->releaseOperation(operation.data());
     }
@@ -492,6 +544,44 @@ TEST_F(OperationRegression, RequestRepeatingASequenceInFlightFails)
     iINCMessage reply(INC_MSG_METHOD_REPLY, 1, request.sequenceNumber());
     device->messageReceived(reply);
     EXPECT_EQ(iINCOperation::STATE_DONE, waiting->getState());
+}
+
+TEST_F(OperationRegression, QueuedControlsCannotActOnAnOperationWithTheSameSequence)
+{
+    iINCMessage request(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> waiting = protocol->sendMessage(request);
+    ASSERT_TRUE(waiting);
+    iSharedDataPointer<iINCOperation> repeated;
+    std::thread submitter([&] {
+        repeated = protocol->sendMessage(request);
+        if (repeated) {
+            repeated->setTimeout(60000);
+            repeated->cancel();
+        }
+    });
+    submitter.join();
+    ASSERT_TRUE(repeated);
+
+    iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
+    EXPECT_EQ(iINCOperation::STATE_FAILED, repeated->getState());
+    EXPECT_EQ(INC_ERROR_SEQUENCE_ERROR, repeated->errorCode());
+    EXPECT_EQ(iINCOperation::STATE_RUNNING, waiting->getState());
+    iEventDispatcher_generic* dispatcher = static_cast<iEventDispatcher_generic*>(iEventDispatcher::instance());
+    EXPECT_TRUE(dispatcher->registeredTimers(protocol).empty());
+}
+
+TEST_F(OperationRegression, ReplyBeforeQueuedCancellationWins)
+{
+    iINCMessage request(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> operation = protocol->sendMessage(request);
+    ASSERT_TRUE(operation);
+    operation->cancel();
+    EXPECT_EQ(iINCOperation::STATE_RUNNING, operation->getState());
+
+    iINCMessage reply(INC_MSG_METHOD_REPLY, 1, request.sequenceNumber());
+    device->messageReceived(reply);
+    iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
+    EXPECT_EQ(iINCOperation::STATE_DONE, operation->getState());
 }
 
 TEST_F(OperationRegression, CallbackRegistrationAfterReplyIsDelivered)
@@ -664,7 +754,6 @@ TEST_F(OperationRegression, ReleaseOnOtherThreadSurvivesOwnerThreadExit)
     worker.start();
     iINCMessage request(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
     iSharedDataPointer<iINCOperation> operation;
-    // created on the worker, so its timer lives there
     ASSERT_TRUE(iObject::invokeMethod(&worker, &ProtocolEventLoopThread::sendOperation,
                                       protocol, request, &operation, BlockingQueuedConnection));
     ASSERT_TRUE(operation);
@@ -676,12 +765,488 @@ TEST_F(OperationRegression, ReleaseOnOtherThreadSurvivesOwnerThreadExit)
     ASSERT_TRUE(iObject::invokeMethod(&worker, &ProtocolEventLoopThread::hold, &entered, &release, QueuedConnection));
     entered.acquire();
     operation.reset();
+    // Operations have no thread affinity and recycle immediately on any thread.
+    iSharedDataPointer<iINCOperation> next = protocol->sendMessage(request);
+    EXPECT_EQ(storage, next.data());
+    next.reset();
     worker.exit();
     release.release();
     ASSERT_TRUE(worker.wait(3000));
+}
 
-    iSharedDataPointer<iINCOperation> next = protocol->sendMessage(request);
-    EXPECT_EQ(storage, next.data());
+TEST_F(OperationRegression, ActiveOwnerReleaseDoesNotTakeTheLifecycleLock)
+{
+    iINCMessage request(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    auto operation = protocol->sendMessage(request);
+    ASSERT_TRUE(operation);
+    iINCOperation* storage = operation.data();
+    protocol->cancelAllOperations(INC_ERROR_DISCONNECTED);
+
+    // Final release on another thread does not touch thread ownership or defer to an event loop.
+    iSemaphore released;
+    iMutex::ScopedLock lock(iThreadData::current()->ownership);
+    std::thread releaser([&] {
+        operation.reset();
+        released.release();
+    });
+    EXPECT_TRUE(released.tryAcquire(1, 2000));
+    lock.unlock();
+    releaser.join();
+
+    auto after = protocol->sendMessage(request);
+    EXPECT_EQ(storage, after.data());
+}
+
+TEST_F(OperationRegression, ReleaseDuringFinalPassRecyclesImmediately)
+{
+    struct FinalPass : iObject {
+        iSemaphore& entered;
+        iSemaphore& resume;
+        FinalPass(iSemaphore& entered, iSemaphore& resume) : entered(entered), resume(resume) {}
+        ~FinalPass() override {
+            entered.release();
+            EXPECT_TRUE(resume.tryAcquire(1, 5000));
+        }
+    };
+    iSemaphore entered, resume;
+    ProtocolEventLoopThread worker;
+    worker.start();
+    iINCMessage request(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> operation;
+    EXPECT_TRUE(iObject::invokeMethod(&worker, &ProtocolEventLoopThread::sendOperation,
+                                     protocol, request, &operation, BlockingQueuedConnection));
+    iINCOperation* storage = operation.data();
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    protocol->cancelAllOperations(INC_ERROR_DISCONNECTED);
+
+    FinalPass* last = new FinalPass(entered, resume);
+    EXPECT_TRUE(last->moveToThread(&worker));
+    EXPECT_TRUE(iObject::connect(worker.eventDispatcher(), &iObject::destroyed, last, [last] {
+        iCoreApplication::postEvent(last, new iEvent(iEvent::User));
+        last->deleteLater();
+    }, DirectConnection));
+    worker.exit();
+    EXPECT_TRUE(entered.tryAcquire(1, 3000));
+    operation.reset();
+    iSharedDataPointer<iINCOperation> during = protocol->sendMessage(
+        iINCMessage(INC_MSG_METHOD_CALL, 1, protocol->nextSequence()));
+    EXPECT_EQ(storage, during.data());
+    resume.release();
+    ASSERT_TRUE(worker.wait(5000));
+}
+
+TEST_F(OperationRegression, ExitingThreadsCanReleaseEachOthersOperations)
+{
+    struct ReleaseAtExit {
+        iSharedDataPointer<iINCOperation>& peer;
+        iSemaphore& entered;
+        iSemaphore& start;
+        iSemaphore& released;
+        iSemaphore& finish;
+        ~ReleaseAtExit() {
+            entered.release();
+            if (!start.tryAcquire(1, 5000))
+                return;
+            peer.reset();
+            released.release();
+            EXPECT_TRUE(finish.tryAcquire(1, 5000));
+        }
+    };
+    struct Owner : ProtocolEventLoopThread {
+        iThreadStorage<ReleaseAtExit*> tls;
+        ReleaseAtExit* task;
+        void run() override {
+            tls.setLocalData(task);
+            exec();
+        }
+    };
+    iSemaphore entered, start, released, finish;
+    iSharedDataPointer<iINCOperation> operations[2];
+    iINCOperation* storage[2];
+    Owner owners[2];
+    for (int i = 0; i < 2; ++i) {
+        owners[i].task = new ReleaseAtExit{operations[1 - i], entered, start, released, finish};
+        owners[i].start();
+        iINCMessage request(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+        EXPECT_TRUE(iObject::invokeMethod(&owners[i], &ProtocolEventLoopThread::sendOperation,
+                                         protocol, request, &operations[i], BlockingQueuedConnection));
+        storage[i] = operations[i].data();
+        EXPECT_NE(nullptr, storage[i]);
+    }
+    iCoreApplication::dispatchPostedEvents(protocol);
+    protocol->cancelAllOperations(INC_ERROR_DISCONNECTED);
+    for (auto& owner : owners)
+        owner.exit();
+
+    // Both exiting threads release each other's operations directly from TLS teardown.
+    EXPECT_TRUE(entered.tryAcquire(2, 3000));
+    start.release(2);
+    EXPECT_TRUE(released.tryAcquire(2, 3000));
+    iINCMessage request(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    auto first = protocol->sendMessage(request);
+    auto second = protocol->sendMessage(request);
+    EXPECT_TRUE((first.data() == storage[0] && second.data() == storage[1])
+             || (first.data() == storage[1] && second.data() == storage[0]));
+    finish.release(2);
+    for (auto& owner : owners)
+        EXPECT_TRUE(owner.wait(5000));
+}
+
+TEST_F(OperationRegression, CrossThreadTimeoutBeforeAndAfterIoDispatch)
+{
+    ProtocolEventLoopThread worker;
+    ASSERT_TRUE(device->moveToThread(&worker));
+    ASSERT_TRUE(protocol->moveToThread(&worker));
+
+    // Case A: setTimeout() before sendMessageImpl() runs on protocol's IO thread.
+    iINCMessage earlyReq(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> earlyOp = protocol->sendMessage(earlyReq);
+    ASSERT_TRUE(earlyOp);
+    struct TimeoutState {
+        iSemaphore done;
+        std::atomic<xintptr> callbackThread{0};
+        std::atomic<int> calls{0};
+    };
+    TimeoutState earlyState;
+    earlyOp->setFinishedCallback([](iINCOperation* completed, void* data) {
+        TimeoutState* st = static_cast<TimeoutState*>(data);
+        EXPECT_EQ(iINCOperation::STATE_TIMEOUT, completed->getState());
+        st->callbackThread.store(iThread::currentThreadHd());
+        ++st->calls;
+        st->done.release();
+    }, &earlyState);
+    earlyOp->setTimeout(25);
+
+    worker.start();
+    ASSERT_TRUE(earlyState.done.tryAcquire(1, 3000));
+    EXPECT_EQ(1, earlyState.calls.load());
+    EXPECT_EQ(worker.threadHd(), earlyState.callbackThread.load());
+
+    // Case B: setTimeout() after the operation is already installed in m_operations.
+    iINCMessage lateReq(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> lateOp = protocol->sendMessage(lateReq);
+    ASSERT_TRUE(lateOp);
+    ASSERT_TRUE(iObject::invokeMethod(protocol, &iObject::thread, BlockingQueuedConnection));
+    TimeoutState lateState;
+    lateOp->setFinishedCallback([](iINCOperation* completed, void* data) {
+        TimeoutState* st = static_cast<TimeoutState*>(data);
+        EXPECT_EQ(iINCOperation::STATE_TIMEOUT, completed->getState());
+        st->callbackThread.store(iThread::currentThreadHd());
+        ++st->calls;
+        st->done.release();
+    }, &lateState);
+    lateOp->setTimeout(25);
+
+    ASSERT_TRUE(lateState.done.tryAcquire(1, 3000));
+    EXPECT_EQ(1, lateState.calls.load());
+    EXPECT_EQ(worker.threadHd(), lateState.callbackThread.load());
+    EXPECT_EQ(2u, protocol->metrics().snapshot().operationsTimeout);
+
+    earlyOp.reset();
+    lateOp.reset();
+    worker.exit();
+    ASSERT_TRUE(worker.wait(3000));
+    ASSERT_TRUE(device->moveToThread(iThread::currentThread()));
+    ASSERT_TRUE(protocol->moveToThread(iThread::currentThread()));
+}
+
+TEST_F(OperationRegression, IoThreadTimeoutBeforeQueuedSendDispatch)
+{
+    ProtocolEventLoopThread worker;
+    ASSERT_TRUE(device->moveToThread(&worker));
+    ASSERT_TRUE(protocol->moveToThread(&worker));
+    worker.start();
+
+    iSharedDataPointer<iINCOperation> op;
+    iSemaphore entered, ready, timedOut;
+    ASSERT_TRUE(iObject::invokeMethod(&worker, &ProtocolEventLoopThread::setTimeoutWhenReady,
+                                      &entered, &ready, &op, QueuedConnection));
+    entered.acquire();
+
+    // The worker is blocked, so sendMessageImpl() stays queued behind the setTimeout() call.
+    iINCMessage req(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    op = protocol->sendMessage(req);
+    ASSERT_TRUE(op);
+    op->setFinishedCallback([](iINCOperation* completed, void* data) {
+        EXPECT_EQ(iINCOperation::STATE_TIMEOUT, completed->getState());
+        static_cast<iSemaphore*>(data)->release();
+    }, &timedOut);
+    ready.release();
+
+    ASSERT_TRUE(timedOut.tryAcquire(1, 3000));
+    EXPECT_EQ(1u, protocol->metrics().snapshot().operationsTimeout);
+
+    op.reset();
+    worker.exit();
+    ASSERT_TRUE(worker.wait(3000));
+    ASSERT_TRUE(device->moveToThread(iThread::currentThread()));
+    ASSERT_TRUE(protocol->moveToThread(iThread::currentThread()));
+}
+
+TEST_F(OperationRegression, TimeoutCanBeExtendedAndShortened)
+{
+    ProtocolEventLoopThread worker;
+    ASSERT_TRUE(device->moveToThread(&worker));
+    ASSERT_TRUE(protocol->moveToThread(&worker));
+    worker.start();
+
+    iINCMessage req(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> op = protocol->sendMessage(req);
+    ASSERT_TRUE(op);
+    iSemaphore timedOut;
+    op->setFinishedCallback([](iINCOperation* completed, void* data) {
+        EXPECT_EQ(iINCOperation::STATE_TIMEOUT, completed->getState());
+        static_cast<iSemaphore*>(data)->release();
+    }, &timedOut);
+
+    op->setTimeout(40);
+    ASSERT_TRUE(iObject::invokeMethod(protocol, &iObject::thread, BlockingQueuedConnection));
+    // Extend well past the initial 40ms deadline.
+    op->setTimeout(400);
+    ASSERT_TRUE(iObject::invokeMethod(protocol, &iObject::thread, BlockingQueuedConnection));
+    EXPECT_FALSE(timedOut.tryAcquire(1, 90));
+    EXPECT_EQ(iINCOperation::STATE_RUNNING, op->getState());
+
+    // Shorten back down so it expires promptly.
+    op->setTimeout(20);
+    ASSERT_TRUE(timedOut.tryAcquire(1, 2000));
+    EXPECT_EQ(iINCOperation::STATE_TIMEOUT, op->getState());
+
+    op.reset();
+    worker.exit();
+    ASSERT_TRUE(worker.wait(3000));
+    ASSERT_TRUE(device->moveToThread(iThread::currentThread()));
+    ASSERT_TRUE(protocol->moveToThread(iThread::currentThread()));
+}
+
+TEST_F(OperationRegression, CancelBeforeTimeoutLeavesStaleTimerHarmless)
+{
+    iINCMessage req(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> op = protocol->sendMessage(req);
+    ASSERT_TRUE(op);
+    std::atomic<int> calls(0);
+    op->setFinishedCallback([](iINCOperation* completed, void* data) {
+        EXPECT_EQ(iINCOperation::STATE_CANCELLED, completed->getState());
+        ++*static_cast<std::atomic<int>*>(data);
+    }, &calls);
+
+    op->setTimeout(15);
+    op->cancel();
+    // Handle cancellation before polling timers, independent of clock timing.
+    iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
+    EXPECT_EQ(1, calls.load());
+    EXPECT_EQ(iINCOperation::STATE_CANCELLED, op->getState());
+
+    // Poll past the original deadline without releasing the operation first.
+    iThread::msleep(50);
+    iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+    EXPECT_EQ(1, calls.load());
+    EXPECT_EQ(iINCOperation::STATE_CANCELLED, op->getState());
+    EXPECT_EQ(0u, protocol->metrics().snapshot().operationsTimeout);
+}
+
+TEST_F(OperationRegression, TimeoutCallbackCanDeleteProtocol)
+{
+    iINCMessage req(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> op = protocol->sendMessage(req);
+    ASSERT_TRUE(op);
+    struct Context {
+        iINCProtocol** protocolSlot;
+        int calls;
+    } ctx = { &protocol, 0 };
+    op->setFinishedCallback([](iINCOperation* completed, void* data) {
+        Context* c = static_cast<Context*>(data);
+        EXPECT_EQ(iINCOperation::STATE_TIMEOUT, completed->getState());
+        ++c->calls;
+        iINCProtocol* target = *c->protocolSlot;
+        *c->protocolSlot = nullptr;
+        delete target;
+    }, &ctx);
+
+    op->setTimeout(10);
+    for (int i = 0; i < 1000 && ctx.calls == 0; ++i) {
+        if (iEventDispatcher::instance())
+            iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+        iThread::msleep(1);
+    }
+    EXPECT_EQ(1, ctx.calls);
+    EXPECT_EQ(nullptr, protocol);
+    EXPECT_EQ(iINCOperation::STATE_TIMEOUT, op->getState());
+    device = nullptr;
+}
+
+TEST_F(OperationRegression, ConcurrentSetTimeoutRacesProtocolDestruction)
+{
+    for (int round = 0; round < 50; ++round) {
+        ProtocolEventLoopThread worker;
+        MockINCDevice* localDev = new MockINCDevice();
+        iINCProtocol* localProto = new iINCProtocol(localDev, false);
+        ASSERT_TRUE(localDev->moveToThread(&worker));
+        ASSERT_TRUE(localProto->moveToThread(&worker));
+        worker.start();
+
+        iINCMessage req(INC_MSG_METHOD_CALL, 1, localProto->nextSequence());
+        iSharedDataPointer<iINCOperation> op = localProto->sendMessage(req);
+        ASSERT_TRUE(op);
+        ASSERT_TRUE(iObject::invokeMethod(localProto, &iObject::thread, BlockingQueuedConnection));
+
+        std::atomic<bool> stop(false);
+        std::atomic<bool> started(false);
+        std::thread setter([&] {
+            started.store(true);
+            while (!stop.load())
+                op->setTimeout(50);
+        });
+        while (!started.load())
+            std::this_thread::yield();
+
+        ASSERT_TRUE(iObject::invokeMethod(&worker, &iObject::thread, BlockingQueuedConnection));
+        // Destroy protocol on its owning worker thread while setter hammers setTimeout().
+        iSemaphore destroyed;
+        ASSERT_TRUE(iObject::invokeMethod(&worker, &ProtocolEventLoopThread::destroyProtocol,
+                                          localProto, &destroyed, QueuedConnection));
+        ASSERT_TRUE(destroyed.tryAcquire(1, 3000));
+
+        stop.store(true);
+        setter.join();
+        op.reset();
+        worker.exit();
+        ASSERT_TRUE(worker.wait(3000));
+    }
+}
+
+TEST_F(OperationRegression, ProtocolDestructionReclaimsUnpublishedRequests)
+{
+    iSharedDataPointer<iMemPool> pool(iMemPool::create(
+        "unpublished-reclaim", "unpublished-reclaim", MEMTYPE_SHARED_POSIX, 128 * 1024, false));
+    ASSERT_TRUE(pool);
+    protocol->enableMempool(pool);
+    iMemBlock* block1 = iMemBlock::new4Pool(pool.data(), 64, 1);
+    iMemBlock* block2 = iMemBlock::new4Pool(pool.data(), 64, 1);
+    ASSERT_NE(nullptr, block1);
+    ASSERT_NE(nullptr, block2);
+    iByteArray::DataPointer storage1(static_cast<iTypedArrayData<char>*>(block1),
+                                    static_cast<char*>(block1->data().value()), 64);
+    iByteArray::DataPointer storage2(static_cast<iTypedArrayData<char>*>(block2),
+                                    static_cast<char*>(block2->data().value()), 64);
+    const iByteArray data1(storage1);
+    const iByteArray data2(storage2);
+
+    ProtocolEventLoopThread worker;
+    ASSERT_TRUE(device->moveToThread(&worker));
+    ASSERT_TRUE(protocol->moveToThread(&worker));
+    worker.start();
+
+    iSemaphore entered, release, destroyed;
+    ASSERT_TRUE(iObject::invokeMethod(&worker, &ProtocolEventLoopThread::holdAndDestroyProtocol,
+                                      protocol, &entered, &release, &destroyed, QueuedConnection));
+    ASSERT_TRUE(entered.tryAcquire(1, 3000));
+
+    // Request 1: caller drops its reference while sendMessageImpl() is still queued;
+    // protocol destruction drops the queued event's sole reference and reclaims immediately.
+    do {
+        iSharedDataPointer<iINCOperation> transientOp = protocol->sendBinaryData(1, true, 0, data1);
+        ASSERT_TRUE(transientOp);
+    } while (false);
+
+    // Request 2: caller keeps its reference across protocol destruction, which must
+    // complete the queued operation and reclaim its SHM lease immediately.
+    iSharedDataPointer<iINCOperation> retainedOp = protocol->sendBinaryData(1, true, 0, data2);
+    ASSERT_TRUE(retainedOp);
+    EXPECT_EQ(2, pool->getStat().nExported);
+
+    protocol = nullptr;
+    device = nullptr;
+    release.release();
+    ASSERT_TRUE(destroyed.tryAcquire(1, 3000));
+
+    EXPECT_EQ(iINCOperation::STATE_FAILED, retainedOp->getState());
+    EXPECT_EQ(INC_ERROR_DISCONNECTED, retainedOp->errorCode());
+    EXPECT_EQ(0, pool->getStat().nExported);
+    retainedOp.reset();
+
+    worker.exit();
+    ASSERT_TRUE(worker.wait(3000));
+}
+
+TEST_F(OperationRegression, CancelStopsArmedTimer)
+{
+    ProtocolEventLoopThread worker;
+    ASSERT_TRUE(device->moveToThread(&worker));
+    ASSERT_TRUE(protocol->moveToThread(&worker));
+    worker.start();
+
+    iINCMessage req(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> op = protocol->sendMessage(req);
+    ASSERT_TRUE(op);
+    op->setTimeout(60000);
+    int timerCount = -1;
+    ASSERT_TRUE(iObject::invokeMethod(&worker, &ProtocolEventLoopThread::countTimers,
+                                      static_cast<iObject*>(protocol), &timerCount,
+                                      BlockingQueuedConnection));
+    EXPECT_EQ(1, timerCount);
+
+    // Cancelling stops the protocol timer without needing releaseOperation().
+    op->cancel();
+    ASSERT_TRUE(iObject::invokeMethod(&worker, &ProtocolEventLoopThread::countTimers,
+                                      static_cast<iObject*>(protocol), &timerCount,
+                                      BlockingQueuedConnection));
+    EXPECT_EQ(0, timerCount);
+
+    op.reset();
+    worker.exit();
+    ASSERT_TRUE(worker.wait(3000));
+    ASSERT_TRUE(device->moveToThread(iThread::currentThread()));
+    ASSERT_TRUE(protocol->moveToThread(iThread::currentThread()));
+
+    // Same-thread cancel also waits until its queued request is handled.
+    iINCMessage localReq(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> localOp = protocol->sendMessage(localReq);
+    ASSERT_TRUE(localOp);
+    localOp->setTimeout(60000);
+    iEventDispatcher_generic* dispatcher = static_cast<iEventDispatcher_generic*>(iEventDispatcher::instance());
+    ASSERT_NE(nullptr, dispatcher);
+    EXPECT_EQ(1u, dispatcher->registeredTimers(protocol).size());
+    localOp->cancel();
+    EXPECT_EQ(iINCOperation::STATE_RUNNING, localOp->getState());
+    EXPECT_EQ(1u, dispatcher->registeredTimers(protocol).size());
+    iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
+    EXPECT_EQ(iINCOperation::STATE_CANCELLED, localOp->getState());
+    EXPECT_EQ(0u, dispatcher->registeredTimers(protocol).size());
+}
+
+TEST_F(OperationRegression, SameTimeoutDoesNotRearmTimer)
+{
+    iEventDispatcher_generic* dispatcher = static_cast<iEventDispatcher_generic*>(iEventDispatcher::instance());
+    ASSERT_NE(nullptr, dispatcher);
+
+    iINCMessage req(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
+    iSharedDataPointer<iINCOperation> op = protocol->sendMessage(req);
+    ASSERT_TRUE(op);
+    op->setTimeout(5000);
+
+    std::list<iTimerInfoList::TimerInfo> timers = dispatcher->registeredTimers(protocol);
+    ASSERT_EQ(1u, timers.size());
+    const int timerId = timers.front().id;
+    const xint64 beforeNs = dispatcher->remainingTimeNSecs(timerId);
+    ASSERT_GT(beforeNs, 0);
+
+    iThread::msleep(25);
+    op->setTimeout(5000);
+
+    timers = dispatcher->registeredTimers(protocol);
+    ASSERT_EQ(1u, timers.size());
+    EXPECT_EQ(timerId, timers.front().id);
+    const xint64 afterSameNs = dispatcher->remainingTimeNSecs(timerId);
+    EXPECT_LT(afterSameNs, beforeNs);
+
+    // Changing the timeout value re-arms with the new interval.
+    op->setTimeout(6000);
+    timers = dispatcher->registeredTimers(protocol);
+    ASSERT_EQ(1u, timers.size());
+    EXPECT_EQ(6000LL * 1000 * 1000, timers.front().interval);
+    EXPECT_GT(dispatcher->remainingTimeNSecs(timers.front().id), 5000LL * 1000 * 1000);
+    op->cancel();
 }
 
 class FrameTestServer : public iINCServer
@@ -1849,6 +2414,8 @@ TEST_F(OperationRegression, ConcurrentCancellationCallsOnce)
         start.store(true);
         firstCanceller.join();
         secondCanceller.join();
+        EXPECT_EQ(0, calls.load());
+        iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
         EXPECT_EQ(1, calls.load());
         protocol->releaseOperation(operation.data());
     }
@@ -1860,6 +2427,7 @@ TEST_F(OperationRegression, LateCallbackCanClearItself)
     iSharedDataPointer<iINCOperation> operation = protocol->sendMessage(message);
     ASSERT_TRUE(operation);
     operation->cancel();
+    iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
     int calls = 0;
     operation->setFinishedCallback([](iINCOperation* completed, void* data) {
         ++*static_cast<int*>(data);
@@ -1870,22 +2438,26 @@ TEST_F(OperationRegression, LateCallbackCanClearItself)
     protocol->releaseOperation(operation.data());
 }
 
-TEST_F(OperationRegression, CancellationRunsInlineOnCallingThread)
+TEST_F(OperationRegression, CancellationFromAnotherThreadRunsOnProtocolThread)
 {
     ProtocolEventLoopThread worker;
     ASSERT_TRUE(device->moveToThread(&worker));
     ASSERT_TRUE(protocol->moveToThread(&worker));
-    worker.start();
     iINCMessage message(INC_MSG_METHOD_CALL, 1, protocol->nextSequence());
     iSharedDataPointer<iINCOperation> operation = protocol->sendMessage(message);
     ASSERT_TRUE(operation);
-    xintptr callbackThread = 0;
+    std::atomic<xintptr> callbackThread(0);
     operation->setFinishedCallback([](iINCOperation*, void* data) {
-        *static_cast<xintptr*>(data) = iThread::currentThreadHd();
+        static_cast<std::atomic<xintptr>*>(data)->store(iThread::currentThreadHd());
     }, &callbackThread);
     operation->cancel();
+    EXPECT_EQ(iINCOperation::STATE_RUNNING, operation->getState());
+    EXPECT_EQ(0, callbackThread.load());
+
+    worker.start();
+    EXPECT_TRUE(iObject::invokeMethod(protocol, &iObject::thread, BlockingQueuedConnection));
     EXPECT_EQ(iINCOperation::STATE_CANCELLED, operation->getState());
-    EXPECT_EQ(iThread::currentThreadHd(), callbackThread);
+    EXPECT_EQ(worker.threadHd(), callbackThread.load());
     operation->setFinishedCallback(nullptr);
     EXPECT_TRUE(iObject::invokeMethod(protocol, &iINCProtocol::releaseOperation,
                                      operation.data(), BlockingQueuedConnection));
@@ -1906,6 +2478,8 @@ TEST_F(OperationRegression, ClearBeforeCompletionSuppressesCallback)
     }, &calls);
     operation->setFinishedCallback(nullptr);
     operation->cancel();
+    iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
+    EXPECT_EQ(iINCOperation::STATE_CANCELLED, operation->getState());
     EXPECT_EQ(0, calls);
     protocol->releaseOperation(operation.data());
 }
@@ -2030,7 +2604,7 @@ TEST_F(INCProtocolUnitTest, SendBinaryDataCopyOverLimitIsRejected) {
     EXPECT_TRUE(device->lastWrittenData.isEmpty());
 }
 
-TEST_F(OperationRegression, CancelBeforeIoDispatchDiscardsUnsentShmFrame)
+TEST_F(OperationRegression, CancelBeforeIoDispatchStillSendsShmFrameAndKeepsLease)
 {
     iSharedDataPointer<iMemPool> pool(iMemPool::create(
         "unsent-shm", "unsent-shm", MEMTYPE_SHARED_POSIX, 128 * 1024, false));
@@ -2047,6 +2621,7 @@ TEST_F(OperationRegression, CancelBeforeIoDispatchDiscardsUnsentShmFrame)
     iSharedDataPointer<iINCOperation> operation = protocol->sendBinaryData(1, true, 0, data);
     ASSERT_TRUE(operation);
     operation->cancel();
+    EXPECT_EQ(iINCOperation::STATE_RUNNING, operation->getState());
     EXPECT_EQ(1, pool->getStat().nExported);
     worker.start();
     EXPECT_TRUE(iObject::invokeMethod(protocol, &iObject::thread, BlockingQueuedConnection));
@@ -2054,8 +2629,14 @@ TEST_F(OperationRegression, CancelBeforeIoDispatchDiscardsUnsentShmFrame)
     EXPECT_TRUE(worker.wait(3000));
     EXPECT_TRUE(protocol->moveToThread(iThread::currentThread()));
     EXPECT_TRUE(device->moveToThread(iThread::currentThread()));
+    EXPECT_FALSE(device->lastWrittenData.isEmpty());
+    EXPECT_EQ(1, pool->getStat().nExported);
+    EXPECT_EQ(iINCOperation::STATE_CANCELLED, operation->getState());
+
+    iINCMessage ack(INC_MSG_BINARY_DATA_ACK, 1, operation->sequenceNumber());
+    ack.payload().putInt32(64);
+    device->messageReceived(ack);
     EXPECT_EQ(0, pool->getStat().nExported);
-    EXPECT_TRUE(device->lastWrittenData.isEmpty());
     EXPECT_EQ(iINCOperation::STATE_CANCELLED, operation->getState());
 }
 
@@ -2104,7 +2685,8 @@ TEST_F(OperationRegression, ProtocolDestructionDropsUnpublishedShmRequest)
     delete protocol;
     protocol = nullptr;
     device = nullptr;
-    operation.reset();
+    EXPECT_EQ(iINCOperation::STATE_FAILED, operation->getState());
+    EXPECT_EQ(INC_ERROR_DISCONNECTED, operation->errorCode());
     EXPECT_EQ(0, pool->getStat().nExported);
 }
 
@@ -2139,6 +2721,8 @@ TEST_F(INCProtocolUnitTest, CancelledQueuedShmLeaseWaitsForOutOfOrderAck) {
     EXPECT_EQ(pool->getStat().nExported, 2);
 
     secondOp->cancel();
+    iCoreApplication::dispatchPostedEvents(protocol, iEvent::MetaCall);
+    EXPECT_EQ(iINCOperation::STATE_CANCELLED, secondOp->getState());
     EXPECT_EQ(pool->getStat().nExported, 2);
     protocol->releaseOperation(secondOp.data());
     EXPECT_EQ(pool->getStat().nExported, 2);
@@ -2157,6 +2741,7 @@ TEST_F(INCProtocolUnitTest, CancelledQueuedShmLeaseWaitsForOutOfOrderAck) {
     };
 
     deliverAck(secondOp->sequenceNumber());
+    EXPECT_EQ(iINCOperation::STATE_CANCELLED, secondOp->getState());
     EXPECT_EQ(pool->getStat().nExported, 1);
     secondOp.reset();
     EXPECT_EQ(pool->getStat().nExported, 1);

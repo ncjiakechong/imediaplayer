@@ -8,6 +8,7 @@
 /// @author  ncjiakechong@gmail.com
 /////////////////////////////////////////////////////////////////
 
+#include <memory>
 #include <core/thread/iatomiccounter.h>
 #include <core/thread/iatomicpointer.h>
 #include "core/kernel/ieventdispatcher.h"
@@ -228,264 +229,125 @@ bool iCoreApplication::doNotify(iObject *receiver, iEvent *event)
 
 bool iCoreApplication::sendEvent(iObject *receiver, iEvent *event)
 {
-    bool selfRequired = threadRequiresCoreApplication();
-    if (!s_self && selfRequired)
+    if (!receiver || !event)
         return false;
+    iThreadData::AffinityGuard::waitIfMoving(receiver);
 
-    iScopedScopeLevelCounter scopeLevelCounter(receiver->m_threadData);
-    if (!selfRequired)
+    iThreadData* current = iThreadData::current();
+    iScopedScopeLevelCounter scope(current);
+    // Only the migration code posts an internal None. A public None is ordinary.
+    if (event->m_internal && event->type() == iEvent::None) {
+        receiver->reregisterTimers();
+        return true;
+    }
+
+    if (!current->requiresCoreApplication)
         return doNotify(receiver, event);
 
-    return s_self->notify(receiver, event);
+    return s_self && s_self->notify(receiver, event);
 }
 
 void iCoreApplication::postEvent(iObject *receiver, iEvent *event, int priority)
 {
-    if (IX_NULLPTR == receiver) {
-        ilog_warn("Unexpected null receiver");
+    if (!receiver || !event) {
+        ilog_warn("Cannot post a null event or post to a null receiver");
         delete event;
         return;
     }
 
-    struct InFlight {
-        explicit InFlight(iObject* o) : obj(o) { ++obj->m_inFlight; }
-        ~InFlight() { --obj->m_inFlight; }
-        iObject* obj;
-    } _inFlight(receiver);
-
-    // Screen as early as possible, but compressEvent() has to scan the queued tier and
-    // only the owner thread may read it, so a cross-thread post is screened by drain()
-    // instead. Catching it here is what keeps an update()-style flood out of the queue.
-    // The cheap tests come first: the thread lookup is not worth paying for a receiver
-    // that has nothing pending.
-    if ((IX_NULLPTR != s_self)
-        && (receiver->m_postedEvents > 0)
-        && s_self->compressEvent(event, receiver)) {
+    std::unique_ptr<iEvent> pending(event);
+    if (event->type() == iEvent::DeferredDelete || event->type() == iEvent::Quit) {
+        // Built-in atomic coalescing runs unconditionally (even on the first post
+        // or without an application instance), independent of compressEvent().
+        iAtomicCounter<xuint8>& flag = event->type() == iEvent::DeferredDelete
+            ? receiver->m_deleteLaterCalled : receiver->m_quitCalled;
+        if (flag.value() || !flag.testAndSet(0, 1))
+            return;
+    } else if (s_self && receiver->m_postedEvents && s_self->compressEvent(event, receiver)) {
+        pending.release();
         return;
     }
 
-    iThreadData *data = receiver->m_threadData.load();
-    if (!data) {
-        // posting during destruction? just delete the event to prevent a leak
-        delete event;
+    iThreadData* wakeTarget = IX_NULLPTR;
+    do {
+        iThreadData::AffinityGuard posting(receiver);
+        iThreadData* data = posting.data;
+        if (!data)
+            return; // Closing. Destroy pending only after dropping the guard.
+
+        if (event->type() == iEvent::DeferredDelete && data == iThreadData::current(false)) {
+            // A foreign callback (e.g. GLib) inside exec() may have no
+            // recorded scope. Keep deletion out of its nested processEvents().
+            iDeferredDeleteEvent* deletion = static_cast<iDeferredDeleteEvent*>(event);
+            deletion->ll = data->loopLevel;
+            deletion->sl = data->scopeLevel;
+            if (!deletion->sl && deletion->ll)
+                deletion->sl = 1;
+        }
+
+        // A move can make a blocking call local between argument copy and publication.
+        if (event->type() == iEvent::MetaCall && iThreadData::blockingCaller(event) == data)
+            break;
+
+        event->m_posted = true;
+        event->m_internal = false;
+        event->m_receiver = receiver;
+        event->m_priority = priority;
+        event->m_next = IX_NULLPTR;
+        ++receiver->m_postedEvents;
+        if (!data->postEventList.pushChain(pending.release()))
+            return;
+        data->ref();
+        wakeTarget = data;
+    } while (false);
+
+    if (!wakeTarget) {
+        pending.reset();
+        ilog_warn("BlockingQueuedConnection cancelled: its receiver moved to the calling thread");
         return;
     }
 
-    if (event->type() == iEvent::DeferredDelete && data == iThreadData::current()) {
-        // remember the current running eventloop for DeferredDelete
-        // events posted in the receiver's thread.
-
-        // Events sent by non-IX event handlers (such as glib) may not
-        // have the scopeLevel set correctly. The scope level makes sure that
-        // code like this:
-        //     foo->deleteLater();
-        //     iApp->processEvents(); // without passing iEvent::DeferredDelete
-        // will not cause "foo" to be deleted before returning to the event loop.
-
-        // If the scope level is 0 while loopLevel != 0, we are called from a
-        // non-conformant code path, and our best guess is that the scope level
-        // should be 1. (Loop level 0 is special: it means that no event loops
-        // are running.)
-        int loopLevel = data->loopLevel;
-        int scopeLevel = data->scopeLevel;
-        if (scopeLevel == 0 && loopLevel != 0)
-            scopeLevel = 1;
-
-        iDeferredDeleteEvent* deleteEvent = static_cast<iDeferredDeleteEvent *>(event);
-        deleteEvent->ll = loopLevel;
-        deleteEvent->sl = scopeLevel;
-    }
-
-    event->m_posted = true;
-    event->m_receiver = receiver;
-    event->m_priority = priority;
-    event->m_next = IX_NULLPTR;
-    ++receiver->m_postedEvents;
-    data->postEventList.push(event);
+    wakeTarget->wakeUpDispatcher();
+    wakeTarget->deref();
 }
 
 void iCoreApplication::dispatchPostedEvents(iObject *receiver, int event_type)
 {
-    if (event_type == -1) {
+    if (-1 == event_type) {
         // we were called by an obsolete event dispatcher.
         event_type = 0;
     }
 
-    iThreadData *threadData = receiver ? receiver->m_threadData.load() : iThreadData::current();
-    if (receiver && threadData != iThreadData::current()) {
-        ilog_warn("Cannot send posted events for objects in another thread");
-        return;
+    iThreadData* threadData = iThreadData::current();
+    if (receiver) {
+        if (receiver->m_threadData.load() != threadData) {
+            ilog_warn("Cannot send posted events for objects in another thread");
+            return;
+        }
+        // The new affinity can be visible just before its batch is linked.
+        // A directed flush must wait before taking its intake snapshot.
+        iThreadData::AffinityGuard::waitIfMoving(receiver);
+        if (!receiver->m_postedEvents)
+            return;
     }
 
-    ++threadData->postEventList.recursion;
-    threadData->postEventList.drain();
-
-    const bool queueEmpty = (threadData->postEventList.size() == 0);
-    const bool nothingToSend = queueEmpty || (receiver && !receiver->m_postedEvents);
-
-    if (nothingToSend) {
-        --threadData->postEventList.recursion;
-        threadData->canWait = queueEmpty ? 1 : 0;
-        if (!threadData->postEventList.empty())
-            threadData->canWait = 0;
-
-        return;
-    }
-
-    // okay. here is the tricky loop. be careful about optimizing
-    // this, it looks the way it does for good reasons.
-    int startOffset = threadData->postEventList.startOffset;
-    int &idx = (!event_type && !receiver) ? threadData->postEventList.startOffset : startOffset;
-    threadData->postEventList.insertionOffset = threadData->postEventList.size();
-
-    // Exception-safe cleaning up without the need for a try/catch block
-    struct CleanUp {
-        iObject *receiver;
-        int event_type;
-        iThreadData *data;
-        bool exceptionCaught;
-        bool deferred;
-        int reposted;
-
-        inline CleanUp(iObject *receiver, int event_type, iThreadData *data) :
-            receiver(receiver), event_type(event_type), data(data), exceptionCaught(true), deferred(false), reposted(0)
-        {}
-        inline ~CleanUp()
-        {
-            --data->postEventList.recursion;
-
-            // clear the global list, i.e. remove everything that was
-            // delivered. Only the outermost pass may: an outer one still holds an iterator.
-            if (!event_type && !receiver && !data->postEventList.recursion && data->postEventList.startOffset >= 0) {
-                iPostEventList::iterator itBegin = data->postEventList.begin();
-                iPostEventList::iterator itEnd = data->postEventList.begin();
-                std::advance(itEnd, data->postEventList.startOffset);
-                data->postEventList.erase(itBegin, itEnd);
-                data->postEventList.insertionOffset -= data->postEventList.startOffset;
-                IX_ASSERT(data->postEventList.insertionOffset >= 0);
-                data->postEventList.startOffset = 0;
-            }
-
-            // What is still queued is no reason to stay awake: it may be a deferred
-            // delete this loop level cannot run. Only a pass that skipped deliverable
-            // events, or was interrupted, owes the dispatcher another round.
-            const int pending = data->postEventList.size() - data->postEventList.startOffset - reposted;
-            if (exceptionCaught || deferred || pending > 0) {
-                data->canWait = 0;
-                return;
-            }
-
-            data->canWait = 1;
-            if (!data->postEventList.intakeEmpty())
-                data->canWait = 0;
-        }
-    };
-    CleanUp cleanup(receiver, event_type, threadData);
-
-    iPostEventList::iterator it = threadData->postEventList.begin();
-    std::advance(it, idx);
-    int itPos = idx;
-    // No drain inside this loop: insertionOffset already defers anything newly posted
-    // to the next pass, and every re-entrant path drains for itself.
-    while (idx < threadData->postEventList.size()) {
-        // avoid live-lock
-        if (idx >= threadData->postEventList.insertionOffset)
-            break;
-
-        std::advance(it, idx - itPos);
-        iEvent*& slot = *it;
-        itPos = ++idx;
-        ++it;
-
-        if (!slot)
-            continue;
-        if ((receiver && receiver != slot->m_receiver) || (event_type && event_type != slot->type())) {
-            cleanup.deferred = true;
-            continue;
-        }
-
-        if (slot->type() == iEvent::DeferredDelete) {
-            // DeferredDelete events are sent either
-            // 1) when the event loop that posted the event has returned; or
-            // 2) if explicitly requested (with QEvent::DeferredDelete) for
-            //    events posted by the current event loop; or
-            // 3) if the event was posted before the outermost event loop.
-
-            const int eventLoopLevel = static_cast<iDeferredDeleteEvent *>(slot)->loopLevel();
-            const int eventScopeLevel = static_cast<iDeferredDeleteEvent *>(slot)->scopeLevel();
-
-            const bool postedBeforeOutermostLoop = eventLoopLevel == 0;
-            const bool allowDeferredDelete =
-                (eventLoopLevel + eventScopeLevel > threadData->loopLevel + threadData->scopeLevel
-                 || (postedBeforeOutermostLoop && threadData->loopLevel > 0)
-                 || (event_type == iEvent::DeferredDelete
-                     && eventLoopLevel + eventScopeLevel == threadData->loopLevel + threadData->scopeLevel));
-            if (!allowDeferredDelete) {
-                // cannot send deferred delete
-                if (!event_type && !receiver) {
-                    // re-post the event so it isn't lost, then tombstone this slot so a
-                    // recursing dispatchPostedEvents() ignores it. Inserting into a std::list
-                    // keeps the slot valid, so the order is free to be the readable one.
-                    threadData->postEventList.enqueue(slot);
-                    slot = IX_NULLPTR;
-                    ++cleanup.reposted;
-                }
-                continue;
-            }
-        }
-
-        // first, we diddle the event so that we can deliver
-        // it, and that no one will try to touch it later.
-        slot->m_posted = false;
-        iEvent *e = slot;
-        iObject * r = slot->m_receiver;
-
+    iPostEventList::DispatchFrame frame(threadData->postEventList);
+    while (iEvent* e = frame.next(receiver, event_type)) {
+        std::unique_ptr<iEvent> delivery(e);
+        e->m_posted = false;
+        iObject* r = e->m_receiver;
         --r->m_postedEvents;
         IX_ASSERT(r->m_postedEvents >= 0);
         if (e->type() == iEvent::Quit)
-            r->m_quitCalled = false;
+            r->m_quitCalled = 0;
 
-        // next, update the data structure so that we're ready
-        // for the next event.
-        slot = IX_NULLPTR;
-
-        // after all that work, it's time to deliver the event.
+        // Publication already established the owner for this slot.
         sendEvent(r, e);
-
-        // careful when adding anything below this point - the
-        // sendEvent() call might invalidate any invariants this
-        // function depends on.
-        delete e;
     }
-
-    cleanup.exceptionCaught = false;
 }
 
-bool iCoreApplication::compressEvent(iEvent * event, iObject *receiver)
+bool iCoreApplication::compressEvent(iEvent *, iObject *)
 {
-    if (event->type() == iEvent::DeferredDelete) {
-        if (receiver->m_deleteLaterCalled) {
-            // there was a previous DeferredDelete event, so we can drop the new one
-            delete event;
-            return true;
-        }
-
-        // armed by the queue's own thread and never cleared, so only the very first
-        // deferred deletion is ever queued
-        receiver->m_deleteLaterCalled = true;
-        return false;
-    }
-
-    if (event->type() == iEvent::Quit) {
-        if (receiver->m_quitCalled) {
-            delete event;
-            return true;
-        }
-
-        receiver->m_quitCalled = true;
-        return false;
-    }
-
     return false;
 }
 

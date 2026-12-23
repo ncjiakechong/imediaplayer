@@ -15,6 +15,8 @@
 #include <unordered_map>
 #endif
 
+#include <core/kernel/iobject.h>
+#include <core/thread/ithread.h>
 #include <core/thread/iatomicpointer.h>
 #include <core/thread/imutex.h>
 #include <core/thread/icondition.h>
@@ -23,77 +25,85 @@
 namespace iShell {
 
 class iThread;
-class iObject;
 class iEvent;
 class iEventLoop;
 class iEventDispatcher;
 class iThreadData;
 
 // The posted event queue of one thread. It owns two tiers of storage:
-//  - intake: a lock-free MPSC stack that any thread may push() onto
-//  - queued: the priority-sorted delivery list, reserved to the owner thread
+//  - intake: a lock-free MPSC stack that any thread may publish a chain to
+//  - queued: the owner's priority-sorted delivery buffer
 // drain() is what moves events from the first tier into the second.
 //
-// Elements are bare iEvent*: the receiver and the priority travel inside the event,
-// because push() has to take it while no list node exists yet.
+// Elements are bare iEvent*: receiver and priority travel inside the event.
 //
-// Threading contract (there is no lock; breaking any of these is a data race):
-//  1. push() is the only entry point other threads may use. Everything else,
-//     iteration included, belongs to the thread that owns the enclosing iThreadData.
-//  2. enqueue() must never insert before insertionOffset. dispatchPostedEvents()
-//     snapshots insertionOffset and stops at it, so this is what makes draining
-//     in the middle of the delivery loop safe and live-lock free.
-//  3. Entries are tombstoned (set to null) rather than erased while recursion > 0,
-//     because an outer dispatchPostedEvents() still holds iterators into the list.
+// Threading contract:
+//  1. Only pushChain() is concurrent. The active owner alone consumes, or
+//     after it stops, an adopter under iThreadData::ownership.
+//  2. Each dispatch frame protects the prefix it saw on entry. A nested drain
+//     can extend the list, but cannot extend an outer frame's work.
+//  3. A consumed slot is tombstoned until no frame protects it. Each frame
+//     leaves the unprotected suffix sorted for the next insertion.
 class iPostEventList
 {
-    // plain allocator: since the intake took over cross-thread posting, list nodes are
-    // only ever allocated and freed by the owner thread
     typedef std::list<iEvent*> List;
+    typedef List::iterator iterator;
 
 public:
-    typedef List::iterator iterator;
-    typedef List::const_iterator const_iterator;
+    typedef bool (*ReceiverPredicate)(const iObject* receiver, const void* ctx);
 
     explicit iPostEventList(iThreadData* owner);
     ~iPostEventList();
 
-    // callable from any thread
-    void push(iEvent* events);
+    // Publish a chain in delivery order from any thread. A true result means
+    // the caller must wake the dispatcher after releasing its posting guard.
+    bool pushChain(iEvent* events);
 
-    // owner thread only
-    void drain();
-    void enqueue(iEvent* event);
-    iEvent* take(iObject* receiver, int eventType);
+    // Detach, in delivery order, every event matching `match`.
+    iEvent* take(ReceiverPredicate match, const void* ctx = IX_NULLPTR);
+    bool hasPendingDeletesAtExit() const;
+    // Normal dispatch only. An explicit DeferredDelete flush also accepts
+    // equal depths; that is decided per event by DispatchFrame::next().
+    bool hasEligibleDeferredDelete(int loopLevel, int scopeLevel) const
+    { return deferredDeleteReady(m_maxDeferredLevel, m_hasZeroLevelDeferred, loopLevel, loopLevel + scopeLevel); }
 
-    iterator begin() { return m_queued.begin(); }
-    iterator end() { return m_queued.end(); }
-    const_iterator begin() const { return m_queued.begin(); }
-    const_iterator end() const { return m_queued.end(); }
-    iterator erase(iterator pos) { return m_queued.erase(pos); }
-    iterator erase(iterator first, iterator last) { return m_queued.erase(first, last); }
-
-    // number of already queued events; the intake is deliberately not counted,
-    // it is what startOffset/insertionOffset arithmetic is indexed against
+    // Count only the queued tier, including any slots protected by a frame.
     int size() const { return int(m_queued.size()); }
     bool intakeEmpty() const { return IX_NULLPTR == m_intake.load(); }
     bool empty() const { return m_queued.empty() && intakeEmpty(); }
 
-public:
-    // recursion == recursion count for dispatchPostedEvents()
-    int recursion;
+    // Owner thread only. Each frame has its own cursor; nested delivery leaves
+    // null slots for the outer cursor to skip.
+    class DispatchFrame {
+    public:
+        explicit DispatchFrame(iPostEventList& queue);
+        ~DispatchFrame();
+        iEvent* next(iObject* receiver, int eventType);
 
-    // sendOffset == the current event to start sending
-    int startOffset;
-    // insertionOffset == set by dispatchPostedEvents to tell enqueue() where to start insertions
-    int insertionOffset;
-
+    private:
+        iPostEventList& m_queue;
+        const iterator m_previousLast;
+        iterator m_next;
+        IX_DISABLE_COPY(DispatchFrame)
+    };
 private:
-    void pushOne(iEvent* event);
+    // A deletion posted at depth `posted` may run once the owner unwinds below it,
+    // or, if posted outside any loop, from inside any loop.
+    static bool deferredDeleteReady(int posted, bool outsideLoop, int loopLevel, int current)
+    { return posted > current || (outsideLoop && loopLevel > 0); }
+    static iEvent* reverse(iEvent* head);
+    static bool higherPriority(const iEvent* a, const iEvent* b);
+    iEvent* sweep(ReceiverPredicate match = IX_NULLPTR, const void* ctx = IX_NULLPTR);
+    iterator suffixBegin() { return m_protectedLast == m_queued.end() ? m_queued.begin() : std::next(m_protectedLast); }
+    void sortSuffix();
+    void drain();
 
     iThreadData* const     m_owner;
     List                   m_queued;
     iAtomicPointer<iEvent> m_intake;
+    iterator               m_protectedLast;
+    int                    m_maxDeferredLevel;
+    bool                   m_hasZeroLevelDeferred;
 };
 
 class iThreadData
@@ -105,16 +115,72 @@ public:
     static iThreadData *current(bool createIfNecessary = true);
     static void clearCurrentThreadData();
 
-    bool canWaitLocked() const { return canWait.value() != 0; }
+    // Owner thread only: loop and callback depth may fall without a new post.
+    bool canWaitLocked() const
+    { return canWait.value() != 0 && !postEventList.hasEligibleDeferredDelete(loopLevel, scopeLevel); }
     inline bool ref() { return m_ref.ref(true); }
     bool deref();
 
+    // Short-lived affinity reads and queue publications enter AccessMask.
+    // Signal lifetime pins can span user code and remain in m_inFlight.
+    enum PostState {
+        PreparingMove = 1 << 28, // ThreadChange active; prevents concurrent move
+        Moving        = 1 << 29, // Commit freeze; blocks new AffinityGuard entries
+        Closing       = 1 << 30, // ~iObject() started; rejects connect & postEvent
+        AccessMask    = PreparingMove - 1
+    };
+
+    // The object owns a reference to its thread data. Borrow it until the
+    // publication/read finishes; the mover closes this gate before replacing it.
+    // Never hold a reservation across a callback, wakeup or event destruction.
+    struct AffinityGuard {
+        enum Mode {
+            RejectClosing, // Publications and moves: return null once ~iObject() begins
+            AllowClosing   // Non-mutating reads (e.g. thread()): still safe until deref()
+        };
+
+        explicit AffinityGuard(const iObject* object, Mode mode = RejectClosing) : object(object) {
+            for (;;) {
+                const int state = object->m_postState++;
+                if (!(state & Moving)) {
+                    data = (mode == RejectClosing && (state & Closing)) ? IX_NULLPTR : object->m_threadData.load();
+                    return;
+                }
+                --object->m_postState;
+                waitIfMoving(object);
+            }
+        }
+        ~AffinityGuard() { --object->m_postState; }
+
+        // A direct call on the new owner can observe its own thread data before
+        // the old owner has published the batch. Only this receiver can block.
+        static inline void waitIfMoving(const iObject* object) {
+            while (object->m_postState.value() & Moving)
+                iThread::yieldCurrentThread();
+        }
+
+        const iObject* const object;
+        iThreadData* data;
+    private:
+        IX_DISABLE_COPY(AffinityGuard)
+    };
+
+    static const iThreadData* blockingCaller(const iEvent* event);
     void wakeUpDispatcher();
     void interruptDispatcher();
     void destroyDispatcher();
+    void ownerStarted() IX_REQUIRES(ownership);
+    void finishPostedEvents();
+    bool beginAdoption(iObject* root);
+    void waitForAdoptions();
+    void endAdoption();
+    iEvent* takePostedEvents(iObject* receiver);
 
-public:
-    bool                            quitNow;
+    // Serializes stopped-thread adoption/cleanup and lifecycle transitions.
+    // Neither normal postEvent() nor active-owner moveToThread() locks this.
+    iMutex ownership;
+
+    iAtomicCounter<int>             quitNow; // exit() publishes before acquiring loopLock
     bool                            isAdopted;
     bool                            requiresCoreApplication;
 
@@ -137,6 +203,9 @@ public:
     TLSMap                          tls;
 private:
     iRefCount                       m_ref;
+    bool                            m_stopped IX_GUARDED_BY(ownership);
+    int                             m_adoptions IX_GUARDED_BY(ownership);
+    iCondition                      m_adoptionDone;
     iAtomicCounter<int>             m_dispatcherUsers;
 };
 

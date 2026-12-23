@@ -33,28 +33,51 @@ typedef enum /*< flags >*/
     IX_IO_NVAL = POLLNVAL    /* Invalid polling request.  */
 } iIOCondition;
 
-typedef struct pollfd iPollFD;
+/// A file descriptor watched by an iPoller, held by its owner (usually as a member of an event source).
+/// Once registered, the record's address is what the kernel hands back, so it cannot be copied and must stay
+/// alive until it is removed. Remove it before closing pfd.fd: the number may otherwise be reused meanwhile.
+struct iPollFD
+{
+    iPollFD() : _private(IX_NULLPTR) { pfd.fd = -1; pfd.events = 0; pfd.revents = 0; }
+
+    struct pollfd pfd;   ///< fd/events are set by the holder; revents is written by iPoller
+
+private:
+    void* _private;      ///< userdata given to iPoller::addFd(), handed back by iPoller::wait()
+
+    friend class iPoller;
+    IX_DISABLE_COPY(iPollFD)
+};
 
 class iPoller {
 public:
+    /// Called inside wait() once per ready fd, after its revents has been written (read and write merged).
+    /// It may only record what it needs: running event source code or calling into this poller is not allowed.
+    typedef void (*ReadyCallback)(iPollFD* fd, void* userdata, void* context);
+
     iPoller();
     ~iPoller();
-    
-    // Register/Modify/Remove file descriptor
-    int addFd(iPollFD* fd);
-    int removeFd(iPollFD* fd);
-    int updateFd(iPollFD* fd);
+
+    /// Register/Modify/Remove file descriptor.
+    /// userdata is handed back by wait(); updateFd() and removeFd() refuse a different one.
+    int addFd(iPollFD* fd, void* userdata);
+    int removeFd(iPollFD* fd, void* userdata);
+    int updateFd(iPollFD* fd, void* userdata);
 
     // Disable/Enable file descriptor for priority-based filtering
     int disableFd(iPollFD* fd);
     int enableFd(iPollFD* fd);
-    
-    // Wait for events
-    // After returning, the ready status is written directly to iPollFD->revents
-    int wait(xint64 timeout);
+
+    /// Waits up to timeout nanoseconds (-1 waits forever) and reports every ready fd to onReady.
+    /// The fds reported by the previous wait() get their revents reset first, so an fd that went idle reads 0.
+    /// Returns the number of ready fds, or -1 on error.
+    int wait(xint64 timeout, ReadyCallback onReady, void* context);
 
 private:
-   void* m_impl;
+    class Backend;      // platform implementation in ipoll.cpp; being nested it shares iPoller's access to iPollFD
+    Backend* m_impl;
+
+    IX_DISABLE_COPY(iPoller)
 };
 
 } // namespace iShell

@@ -25,6 +25,15 @@ namespace iShell {
 
 static thread_local iThreadData *currentThreadData = IX_NULLPTR;
 
+// The watcher owns the final reference, but cannot dispatch the departing
+// thread's callbacks. Drain deferred deletes and mark stopped in the original TLS context.
+struct AdoptedThreadExit {
+    ~AdoptedThreadExit() {
+        if (currentThreadData && currentThreadData->isAdopted)
+            currentThreadData->finishPostedEvents();
+    }
+};
+
 const DWORD MS_VC_EXCEPTION = 0x406D1388;
 #pragma pack(push,8)
 typedef struct tagTHREADNAME_INFO
@@ -97,6 +106,8 @@ iThreadData* iThreadData::current(bool createIfNecessary)
         data->thread = new iAdoptedThread(data);
         data->threadHd = iThread::currentThreadHd();
         data->deref();
+        static thread_local AdoptedThreadExit onExit;
+        IX_UNUSED(onExit);
 
         // for winrt the main thread is set explicitly in iCoreApplication's constructor as the
         // native main thread (Xaml thread) is not main thread.
@@ -294,6 +305,7 @@ void iThreadImpl::internalThreadFunc()
         data->ref();
     }
 
+    data->waitForAdoptions();
     if (IX_NULLPTR == data->dispatcher.load())
         data->dispatcher = iCoreApplication::createEventDispatcher();
 
@@ -312,13 +324,14 @@ void iThreadImpl::internalThreadFunc()
         iThreadStorageData::finish((void**)&data->tls);
 
         data->destroyDispatcher();
-        iCoreApplication::dispatchPostedEvents(IX_NULLPTR, iEvent::DeferredDelete);
+        data->finishPostedEvents();
         thread->m_mutex.lock();
 
         thread->m_running = false;
         thread->m_finished = true;
         thread->m_isInFinish = false;
         thread->m_doneCond.broadcast();
+        clear_thread_data();
         data->deref();
 
         CloseHandle(m_platform);

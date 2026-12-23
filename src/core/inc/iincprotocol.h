@@ -133,6 +133,9 @@ public:
     void messageReceived(iINCMessage msg);
     void errorOccurred(xint32 errorCode);
 
+protected:
+    bool event(iEvent* e) IX_OVERRIDE;
+
 private:
     void onMessageReceived(const iINCMessage& msg);
     void onReadyWrite();
@@ -149,7 +152,11 @@ private:
     /// Counts a received binary frame that cannot be delivered, and refuses it unless the sender waits for no answer
     void rejectBinaryFrame(xuint32 channel, xuint32 seqNum, bool broadcast);
 
-    static void operationDeleter(iINCOperation* op, void* userData);
+    static void onOperationEvent(iINCOperation* op, iINCOperation::OwnerEvent event, xint64 timeout, void* ownerData);
+    void setOperationTimeout(iSharedDataPointer<iINCOperation> op, xint64 timeout);
+    void cancelOperation(iSharedDataPointer<iINCOperation> op);
+    void armOperationTimer(iINCOperation* op);
+    void stopOperationTimer(iINCOperation* op);
     void releaseLease(iINCOperation* op);
 
     /// Lives on the stack around user callbacks, which may delete the protocol; the destructor flags every live one.

@@ -87,7 +87,7 @@ public:
     iObject(const iString& name, iObject* parent = IX_NULLPTR);
 
     /// Destroy in the object's affinity thread; use deleteLater() from other threads.
-    /// Wrong-thread destruction cannot safely remove queued events and leaves them pending.
+    /// A stopped thread's queue can be cleaned up after wait(), never while it is finishing.
     virtual ~iObject();
 
     void deleteLater();
@@ -109,6 +109,12 @@ public:
     inline const iObjectList& children() const { return m_children; }
 
     iThread* thread() const;
+    /// Move from the owner thread, or adopt into the caller after the old
+    /// thread has stopped. Children and pending events move as a single batch.
+    /// Known conflicts (parented, reentrant move, foreign-thread child) are
+    /// rejected before ThreadChange. ThreadChange handlers must not modify the
+    /// migrating tree's parent/child links; a pending BlockingQueuedConnection
+    /// from targetThread is cancelled and fails cleanly instead of deadlocking.
     bool moveToThread(iThread *targetThread);
 
     // Most OS do not support nanoseconds timers, and it will roundup to milliseconds
@@ -410,23 +416,31 @@ private:
     static _iConnectionList* findConnectionList(_iObjectConnectionList* connectionLists, _iMemberFunction signal);
     static _iConnectionList* ensureConnectionList(_iObjectConnectionList* connectionLists, _iMemberFunction signal);
 
-    void setThreadData_helper(iThreadData *currentData, iThreadData *targetData);
     void moveToThread_helper();
-    void removeEvents(int eventType);
+    bool setThreadData_helper(iThreadData* from, iThreadData* to);
+    void reregisterTimers();
 
-    void reregisterTimers(void*);
+    // The object owns its timers; a dispatcher only schedules them. registered
+    // says whether the current one has been asked to.
+    struct RunningTimer {
+        int id;
+        xuint8 type;
+        bool registered;
+        xint64 interval;
+        xintptr userdata;
+    };
 
     static bool invokeMethodImpl(const _iConnection& c, void* args);
 
     static iMetaObject* registerMetaObject(xuint64 typeHash, const char* className, const iMetaObject* super);
     static void unregisterMetaObject(xuint64 typeHash);
 
-    bool m_wasDeleted;
-    bool m_isDeletingChildren;
-    bool m_deleteLaterCalled;
-    bool m_quitCalled;
+    bool m_isDeletingChildren : 1;
+    iAtomicCounter<xuint8> m_deleteLaterCalled;
+    iAtomicCounter<xuint8> m_quitCalled;
+    iAtomicCounter<xuint8> m_blockSig;
 
-    iAtomicCounter<int> m_blockSig;
+    mutable iAtomicCounter<int> m_postState;
     iAtomicCounter<int> m_inFlight;
     iAtomicCounter<int> m_postedEvents;
 
@@ -445,10 +459,10 @@ private:
     _iSender*  m_currentSender;
     iMutex     m_signalSlotLock;
 
-    iVarLengthArray<int, 2> m_runningTimers;
+    iVarLengthArray<RunningTimer, 2> m_runningTimers;
 
     IX_DISABLE_COPY(iObject)
-    friend class iPostEventList;
+    friend class iThreadData;
     friend class iCoreApplication;
     friend struct isharedpointer::ExternalRefCountData;
 };

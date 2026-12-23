@@ -8,41 +8,19 @@
 /// @par Asynchronous Features:
 /// - Non-blocking RPC with callbacks
 /// - Operation state tracking (running/done/failed/timeout)
-/// - Automatic timeout management via iTimer
+/// - Automatic timeout management via owning protocol's IO thread
 /// @version 1.0
 /// @author  ncjiakechong@gmail.com
 /////////////////////////////////////////////////////////////////
 #ifndef IINCOPERATION_H
 #define IINCOPERATION_H
 
-#include <core/kernel/iobject.h>
 #include <core/utils/ishareddata.h>
 #include <core/inc/iinctagstruct.h>
 #include <core/thread/iatomiccounter.h>
 #include <core/thread/iatomicpointer.h>
 
 namespace iShell {
-
-class iINCOperation;
-
-/// @brief Single-shot timer and deferred deleter for one operation.
-class IX_CORE_EXPORT iINCOperationTimer : public iObject
-{
-    IX_OBJECT(iINCOperationTimer)
-public:
-    explicit iINCOperationTimer(iINCOperation* operation, iObject* parent = IX_NULLPTR);
-
-    void stop();
-    void toggleAlarm(xint64 timeout);
-    bool isActive() const { return m_alarmId > 0; }
-
-protected:
-    bool event(iEvent* e) IX_OVERRIDE;
-
-private:
-    int            m_alarmId;
-    iINCOperation* m_operation;
-};
 
 /// @brief Tracks asynchronous operation state and result
 /// @details Each async operation returns an iSharedDataPointer<iINCOperation> for automatic lifecycle management.
@@ -51,7 +29,7 @@ private:
 /// @par Async Architecture:
 /// - Non-blocking: All RPC operations return immediately
 /// - Callback-driven: State changes trigger callbacks
-/// - Timeout support: Automatic timeout via iTimer
+/// - Timeout support: Automatic timeout driven by the owning protocol's IO thread
 /// - Cancellable: Operations can be cancelled anytime
 class IX_CORE_EXPORT iINCOperation : public iSharedData
 {
@@ -65,8 +43,9 @@ public:
         STATE_CANCELLED     ///< Cancelled by user
     };
 
-    /// Cancel the operation
-    /// @note Server may still process the request; completion reports STATE_CANCELLED.
+    /// Queue a local cancellation on the protocol's I/O thread, even when called there.
+    /// If still running when handled, the operation completes as STATE_CANCELLED.
+    /// This does not withdraw a submitted message; the server may still process it.
     /// Shared-memory leases remain held until acknowledgement or connection cleanup.
     void cancel();
 
@@ -82,14 +61,18 @@ public:
     /// Get result data (valid when state is DONE)
     iINCTagStruct resultData() const;
 
-    /// Set timeout for this operation (milliseconds)
-    /// @param timeout Timeout in ms (0 = no timeout)
+    /// Set or update the timeout interval on the protocol's I/O thread.
+    /// @param timeout Interval in milliseconds. Non-positive values are ignored;
+    ///        values above 24 hours are clamped. The same effective interval keeps
+    ///        the currently armed timer without resetting it.
+    /// @note The interval starts when the I/O thread arms the timer.
     void setTimeout(xint64 timeout);
 
     /// Set callback for operation completion
     /// @param callback Function pointer to call when finished (IX_NULLPTR to clear)
     /// @param userData User data passed to callback
-    /// Callbacks run inline on completion or on registration if already complete.
+    /// Completion callbacks run on the owning protocol's I/O thread. Late registration
+    /// on a finished operation still runs inline on the caller's thread.
     /// At most one non-null registration is allowed during this operation's lifetime.
     /// Registration and clearing must be serialized, but may race with completion.
     /// Clearing does not wait for an already claimed callback; its userData must remain alive.
@@ -97,8 +80,14 @@ public:
     void setFinishedCallback(FinishedCallback callback, void* userData = IX_NULLPTR);
 
 private:
-    typedef void (*OwnerDeleter)(iINCOperation* op, void* userData);
-    iINCOperation(xuint32 seqNum, iObject* parent, OwnerDeleter deleter = IX_NULLPTR, void* ownerData = IX_NULLPTR);
+    enum OwnerEvent {
+        EVENT_DELETE,
+        EVENT_CANCEL,
+        EVENT_SET_TIMEOUT
+    };
+    typedef void (*OwnerCallback)(iINCOperation* op, OwnerEvent event, xint64 timeout, void* ownerData);
+
+    iINCOperation(xuint32 seqNum, OwnerCallback callback, void* ownerData);
     virtual ~iINCOperation();
 
     void setState(State st);
@@ -106,29 +95,25 @@ private:
     void invokeFinishedCallback();
 
     void doFree() IX_OVERRIDE;
-    void destroyOrRecycle();
-    void onTimeout();
 
-    xuint32         m_seqNum;
-    iAtomicCounter<State> m_state;
+    xuint32                 m_seqNum;
+    iAtomicCounter<State>   m_state;   ///< The protocol publishes the terminal state and result to readers.
+    xint64                  m_timeout; ///< Protocol-thread only; requested interval in ms (0 = none).
 
     // Result data
-    iByteArray      m_resultData;
-    xint32          m_errorCode;
-    xuint32         m_blockID;
-
-    iINCOperationTimer m_timer;
+    iByteArray              m_resultData;
+    xint32                  m_errorCode;
+    xuint32                 m_blockID;
+    int                     m_timerId;      ///< Protocol-thread only; 0 whenever not in m_operations
 
     typedef void CallbackFunction(iINCOperation*, void*);
     iAtomicPointer<CallbackFunction> m_finishedCallback;
     void*   m_finishedUserData;
 
-    // Custom deleter support
-    OwnerDeleter m_ownerDeleter;
-    void*   m_ownerData;
+    OwnerCallback           m_ownerCallback;
+    void*                   m_ownerData;
 
     friend class iINCProtocol;
-    friend class iINCOperationTimer;
     IX_DISABLE_COPY(iINCOperation)
 };
 

@@ -10,8 +10,8 @@
 #ifndef ITIMERINFO_H
 #define ITIMERINFO_H
 
+#include <list>
 #include <core/global/inamespace.h>
-#include <core/kernel/ieventdispatcher.h>
 #include "thread/icacheallocator.h"
 
 namespace iShell {
@@ -43,10 +43,14 @@ public:
 
     xint64 timerRemainingTime(int timerId);
 
+    static int allocateTimerId();
+    static void releaseTimerId(int timerId);
+
+    // The list borrows ids: whoever allocated one releases it.
     void registerTimer(int timerId, xint64 interval, TimerType timerType, iObject *object, xintptr userdata);
-    bool unregisterTimer(int timerId);
-    bool unregisterTimers(iObject *object, bool releaseId);
-    std::list<iEventDispatcher::TimerInfo> registeredTimers(iObject *object) const;
+    void unregisterTimer(int timerId);
+    void unregisterTimers(iObject *object);
+    std::list<TimerInfo> registeredTimers(iObject *object) const;
 
     int activateTimers();
 
@@ -57,7 +61,8 @@ private:
     // so arming/stopping a timer recycles a node instead of hitting the heap.
     typedef std::list<TimerInfo, iCacheAllocator<TimerInfo> > TimerContainer;
 
-    TimerContainer::iterator timerInsert(const TimerInfo&);
+    TimerContainer::iterator timerPosition(xint64 timeout, TimerContainer::iterator front, TimerContainer::iterator back);
+    TimerContainer::iterator eraseTimer(TimerContainer::iterator it);
 
     xint64 m_currentTime; // nanosecond
 

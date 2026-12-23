@@ -18,6 +18,8 @@
 
 #include <vector>
 #include <glib.h>
+#include <core/thread/iatomiccounter.h>
+#include <core/thread/iwakeup.h>
 #include <core/kernel/ieventdispatcher.h>
 
 namespace iShell {
@@ -37,11 +39,6 @@ public:
 
     virtual bool processEvents(iEventLoop::ProcessEventsFlags flags, int maxPriority = INT_MAX) IX_OVERRIDE;
 
-    virtual void reregisterTimer(int timerId, xint64 interval, TimerType timerType, iObject *object, xintptr userdata) IX_OVERRIDE;
-    virtual bool unregisterTimer(int timerId) IX_OVERRIDE;
-    virtual bool unregisterTimers(iObject *object, bool releaseId) IX_OVERRIDE;
-    virtual std::list<TimerInfo> registeredTimers(iObject *object) const IX_OVERRIDE;
-
     virtual xint64 remainingTimeNSecs(int timerId) IX_OVERRIDE;
 
     virtual void wakeUp() IX_OVERRIDE;
@@ -50,6 +47,10 @@ public:
     void runTimersOnceWithNormalPriority();
 
 protected:
+    virtual void registerTimer(int timerId, xint64 interval, TimerType timerType, iObject *object, xintptr userdata) IX_OVERRIDE;
+    virtual void unregisterTimer(int timerId) IX_OVERRIDE;
+    virtual void unregisterTimers(iObject *object) IX_OVERRIDE;
+
     virtual int addEventSource(iEventSource* source) IX_OVERRIDE;
     virtual int removeEventSource(iEventSource* source) IX_OVERRIDE;
     virtual int addPoll(iPollFD* fd, iEventSource* source) IX_OVERRIDE;
@@ -57,6 +58,9 @@ protected:
     virtual int updatePoll(iPollFD* fd, iEventSource* source) IX_OVERRIDE;
 
 protected:
+    iAtomicCounter<int> m_interrupted;
+    iWakeup m_wakeup;
+    iPollFD m_wakeUpRec;
     GMainContext* m_mainContext;
     GPostEventSource* m_postEventSource;
     GTimerSource* m_timerSource;

@@ -38,6 +38,7 @@ public:
 
     Type load() const;
     void store(Type newValue);
+    Type exchange(Type newValue);
 
     bool testAndSet(Type expectedValue, Type newValue);
 
@@ -92,6 +93,10 @@ inline void iAtomicPointer<X>::store(Type newValue)
 { m_pointer.store(newValue); }
 
 template <typename X>
+inline typename iAtomicPointer<X>::Type iAtomicPointer<X>::exchange(Type newValue)
+{ return m_pointer.exchange(newValue); }
+
+template <typename X>
 inline bool iAtomicPointer<X>::testAndSet(Type expectedValue, Type newValue)
 { return m_pointer.compare_exchange_strong(expectedValue, newValue); }
 
@@ -118,6 +123,20 @@ inline typename iAtomicPointer<X>::Type iAtomicPointer<X>::load() const
 template <typename X>
 inline void iAtomicPointer<X>::store(Type newValue)
 { IX_ATOMIC_STORE(&m_pointer.value, newValue); }
+
+template <typename X>
+inline typename iAtomicPointer<X>::Type iAtomicPointer<X>::exchange(Type newValue)
+{
+#if defined(IX_HAVE_ATOMIC_BUILTIN)
+    return __atomic_exchange_n(&m_pointer.value, newValue, __ATOMIC_SEQ_CST);
+#else
+    Type old;
+    do {
+        old = load();
+    } while (!testAndSet(old, newValue));
+    return old;
+#endif
+}
 
 template <typename X>
 inline bool iAtomicPointer<X>::testAndSet(Type expectedValue, Type newValue)
@@ -158,6 +177,15 @@ inline void iAtomicPointer<X>::store(Type newValue)
 {
     iMutex::ScopedLock lock(m_pointer.mutex);
     m_pointer.value = newValue;
+}
+
+template <typename X>
+inline typename iAtomicPointer<X>::Type iAtomicPointer<X>::exchange(Type newValue)
+{
+    iMutex::ScopedLock lock(m_pointer.mutex);
+    Type old = m_pointer.value;
+    m_pointer.value = newValue;
+    return old;
 }
 
 template <typename X>

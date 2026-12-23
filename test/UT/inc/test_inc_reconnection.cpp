@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 #include <core/inc/iincserver.h>
 #include <core/inc/iinccontext.h>
+#include <core/inc/iincoperation.h>
 #include <core/inc/iincstream.h>
 #include <core/inc/iincerror.h>
 #include <core/kernel/icoreapplication.h>
@@ -643,4 +644,115 @@ TEST_F(INCReconnectionTest, CloseIsFinalWithRetriesLeft)
     delete context;
     delete helper;
     delete server;
+}
+
+namespace {
+
+/// Leaves every call unanswered, so that it stays pending until the connection ends
+class SilentServer : public TestEchoServer
+{
+    IX_OBJECT(SilentServer)
+public:
+    // The IO threads still call handleMethod() until then, too late for the base destructor
+    ~SilentServer() { close(); }
+protected:
+    void handleMethod(iINCConnection*, xuint32, const iString&, xuint16, const iByteArray&) override {}
+};
+
+/// Closes itself once its pending call fails, a usual reaction to a lost connection
+class ClosingContext : public iINCContext
+{
+    IX_OBJECT(ClosingContext)
+public:
+    explicit ClosingContext(bool ioThread) : iINCContext(iString("TestClient")), callbacks(0)
+    {
+        iINCContextConfig config;
+        config.setEnableIOThread(ioThread);
+        config.setAutoReconnect(true);
+        config.setMaxReconnectAttempts(20);
+        setConfig(config);
+    }
+
+    bool callPending()
+    {
+        iSharedDataPointer<iINCOperation> op = callMethod(iString("never"), 1, iByteArray(), 30000);
+        if (!op) return false;
+        op->setFinishedCallback(&ClosingContext::onFinished, this);
+        return true;
+    }
+
+    int callbacks;
+
+private:
+    static void onFinished(iINCOperation* op, void* userData)
+    {
+        EXPECT_EQ(iINCOperation::STATE_FAILED, op->getState());
+        ClosingContext* self = static_cast<ClosingContext*>(userData);
+        ++self->callbacks;
+        self->close();
+    }
+};
+
+} // namespace
+
+// Closing fails the pending calls, whose callbacks then run in the middle of it
+TEST_F(INCReconnectionTest, CallbackMayCloseAContextThatIsClosing)
+{
+    const iString url("tcp://127.0.0.1:9101");
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool ioThread = (mode & 1) != 0;
+        const bool serverEnds = (mode & 2) != 0;
+        SCOPED_TRACE(::testing::Message() << "ioThread=" << ioThread << " serverEnds=" << serverEnds);
+
+        SilentServer server;
+        ASSERT_EQ(0, server.listenOn(url));
+        ClosingContext context(ioThread);
+        ReconnectionHelper helper;
+        iObject::connect(&context, &iINCContext::stateChanged, &helper, &ReconnectionHelper::onStateChanged);
+        iObject::connect(&context, &iINCContext::disconnected, &helper, &ReconnectionHelper::onDisconnected);
+        ASSERT_EQ(0, context.connectTo(url));
+        waitForState(&helper, iINCContext::STATE_CONNECTED, 2000);
+        ASSERT_TRUE(context.callPending());
+
+        if (serverEnds)
+            server.close();
+        else
+            context.close();
+        waitForState(&helper, iINCContext::STATE_TERMINATED, 2000);
+
+        // The callback's close() is final: the outer one neither reports a failure nor retries
+        EXPECT_EQ(iINCContext::STATE_TERMINATED, context.state());
+        EXPECT_EQ(1, context.callbacks);
+        EXPECT_EQ(1, helper.disconnects);
+    }
+}
+
+// The slots of that inner close() may connect again; the outer one must leave the new connection alone
+TEST_F(INCReconnectionTest, CallbackMayReconnectAContextThatIsClosing)
+{
+    const iString url("tcp://127.0.0.1:9101");
+    for (int ioThread = 0; ioThread < 2; ++ioThread) {
+        SCOPED_TRACE(ioThread);
+
+        SilentServer server;
+        ASSERT_EQ(0, server.listenOn(url));
+        int disconnects = 0; // outlives the context, whose destructor disconnects once more
+        ClosingContext context(ioThread != 0);
+        ReconnectionHelper helper;
+        iObject::connect(&context, &iINCContext::stateChanged, &helper, &ReconnectionHelper::onStateChanged);
+        iObject::connect(&context, &iINCContext::disconnected, &context, [&]() {
+            if (0 == disconnects++)
+                EXPECT_EQ(0, context.connectTo(url));
+        });
+        ASSERT_EQ(0, context.connectTo(url));
+        waitForState(&helper, iINCContext::STATE_CONNECTED, 2000);
+        ASSERT_TRUE(context.callPending());
+
+        context.close();
+        EXPECT_EQ(iINCContext::STATE_CONNECTING, context.state());
+        waitForState(&helper, iINCContext::STATE_CONNECTED, 2000);
+        EXPECT_EQ(iINCContext::STATE_CONNECTED, context.state());
+        EXPECT_EQ(1, context.callbacks);
+        EXPECT_EQ(1, disconnects);
+    }
 }

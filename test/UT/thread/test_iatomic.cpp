@@ -26,6 +26,15 @@ TEST_F(AtomicTest, AtomicPointer) {
     EXPECT_EQ(ptr.load(), &x);
 }
 
+TEST_F(AtomicTest, AtomicPointerExchangeReturnsPreviousPointer) {
+    int first = 1, second = 2;
+    iShell::iAtomicPointer<int> ptr;
+    EXPECT_EQ(nullptr, ptr.exchange(&first));
+    EXPECT_EQ(&first, ptr.exchange(&second));
+    EXPECT_EQ(&second, ptr.exchange(nullptr));
+    EXPECT_EQ(nullptr, ptr.load());
+}
+
 TEST_F(AtomicTest, AtomicCounterIncrement) {
     iShell::iAtomicCounter<int> counter(0);
     for (int i = 0; i < 100; ++i) {

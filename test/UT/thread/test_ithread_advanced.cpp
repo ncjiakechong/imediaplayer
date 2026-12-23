@@ -8,12 +8,16 @@
 #include <core/thread/ithread.h>
 #include <core/thread/imutex.h>
 #include <core/kernel/ieventdispatcher.h>
+#include <core/kernel/icoreapplication.h>
+#include <core/kernel/ievent.h>
+#include <core/kernel/itimer.h>
 #include <core/thread/isemaphore.h>
 #include <thread/ithread_p.h>
 #include <thread/ieventdispatcher_generic.h>
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <thread>
 
 using namespace iShell;
@@ -48,6 +52,81 @@ TEST(ThreadLifetimeRegression, DispatcherIsDestroyedAndRecreatedAcrossRestarts)
         EXPECT_EQ(round, observer.observed.load());
         EXPECT_EQ(round, observer.destroyed.load());
         EXPECT_EQ(nullptr, worker.eventDispatcher());
+    }
+}
+
+extern void setUseGlibDispatcher(bool use);
+
+TEST(ThreadLifetimeRegression, RestartedDispatcherReclaimsOldObjectTimerIds)
+{
+    struct Worker : iThread {
+        std::unique_ptr<iObject> stopped;
+        std::unique_ptr<iObject> destroyed;
+        int stoppedId = 0, destroyedId = 0, closingId = 0, freshId = 0;
+        int reusedStopped = 0, reusedDestroyed = 0, reusedClosing = 0, reusedFresh = 0;
+        int ticks = 0;
+        bool removedFreshSchedule = false;
+
+        void run() override {
+            if (!stopped) {
+                stopped.reset(new iObject);
+                destroyed.reset(new iObject);
+                stoppedId = stopped->startTimer(60000);
+                destroyedId = destroyed->startTimer(60000);
+                // The dispatcher unpublishes itself before destroying this child.
+                iTimer* closingTimer = new iTimer(eventDispatcher());
+                closingTimer->start(60000);
+                closingId = closingTimer->timerId();
+                return;
+            }
+
+            iObject probe;
+            reusedClosing = probe.startTimer(60000);
+            stopped->killTimer(stoppedId);
+            reusedStopped = probe.startTimer(60000);
+
+            // Destruction must clean up both a stale record and a live schedule.
+            freshId = destroyed->startTimer(60000);
+            destroyed.reset();
+            removedFreshSchedule = eventDispatcher()->remainingTimeNSecs(freshId) == -1;
+            reusedFresh = probe.startTimer(60000);
+            reusedDestroyed = probe.startTimer(60000);
+
+            iTimer tick;
+            tick.setSingleShot(true);
+            iObject::connect(&tick, &iTimer::timeout, &tick, [this]() { ++ticks; });
+            tick.start(0);
+            eventDispatcher()->processEvents(iEventLoop::AllEvents);
+        }
+    };
+
+    struct ResetDispatcher {
+        ~ResetDispatcher() { setUseGlibDispatcher(false); }
+    } resetDispatcher;
+    const bool backends[] = { false,
+#ifdef IBUILD_HAVE_GLIB
+        true,
+#endif
+    };
+    for (bool glib : backends) {
+        SCOPED_TRACE(glib ? "GLib" : "generic");
+        setUseGlibDispatcher(glib);
+        Worker worker;
+        worker.start();
+        ASSERT_TRUE(worker.wait(3000));
+        ASSERT_GT(worker.closingId, 0);
+        ASSERT_GT(worker.stoppedId, 0);
+        ASSERT_GT(worker.destroyedId, 0);
+
+        worker.start();
+        ASSERT_TRUE(worker.wait(3000));
+        ASSERT_GT(worker.freshId, 0);
+        EXPECT_TRUE(worker.removedFreshSchedule);
+        EXPECT_EQ(worker.closingId, worker.reusedClosing);
+        EXPECT_EQ(worker.stoppedId, worker.reusedStopped);
+        EXPECT_EQ(worker.freshId, worker.reusedFresh);
+        EXPECT_EQ(worker.destroyedId, worker.reusedDestroyed);
+        EXPECT_EQ(1, worker.ticks);
     }
 }
 
@@ -153,6 +232,173 @@ TEST(ThreadLifetimeRegression, WaitFinishesBeforeStoppedThreadDeletion)
     EXPECT_TRUE(safe.load());
 }
 
+TEST(ThreadLifetimeRegression, CannotAdoptWhileFinalDispatchIsStillRunning)
+{
+    DispatcherGate gate;
+    gate.blockClosing = true;
+    GatedDispatcherWorker worker(&gate);
+    iObject object;
+    ASSERT_TRUE(object.moveToThread(&worker));
+    worker.start();
+    EXPECT_TRUE(gate.ready.tryAcquire(1, 3000));
+    gate.leaveRun.release();
+    EXPECT_TRUE(gate.closing.tryAcquire(1, 3000));
+    EXPECT_FALSE(worker.isRunning());
+    EXPECT_FALSE(object.moveToThread(iThread::currentThread()));
+    EXPECT_EQ(&worker, object.thread());
+    gate.leaveClosing.release();
+    ASSERT_TRUE(worker.wait(3000));
+    EXPECT_TRUE(object.moveToThread(iThread::currentThread()));
+}
+
+TEST(ThreadLifetimeRegression, RestartWaitsForConcurrentAdoptionsOfStoppedQueue)
+{
+    struct Worker : iThread {
+        iSemaphore ran;
+        void run() override { ran.release(); }
+    } worker;
+    iSemaphore entered, resume;
+    struct Receiver : iObject {
+        Receiver(iThread& source, iSemaphore& entered, iSemaphore& resume)
+            : source(source), entered(entered), resume(resume) {}
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::ThreadChange && thread() == &source) {
+                entered.release();
+                EXPECT_TRUE(resume.tryAcquire(1, 5000));
+            }
+            if (e->type() == iEvent::User) {
+                ++count;
+                return true;
+            }
+            return iObject::event(e);
+        }
+        iThread& source;
+        iSemaphore& entered;
+        iSemaphore& resume;
+        int count = 0;
+    } a(worker, entered, resume), b(worker, entered, resume);
+
+    worker.start();
+    ASSERT_TRUE(worker.wait(3000));
+    ASSERT_TRUE(worker.ran.tryAcquire(1, 3000));
+    ASSERT_TRUE(a.moveToThread(&worker));
+    ASSERT_TRUE(b.moveToThread(&worker));
+    iObject c;
+    ASSERT_TRUE(c.moveToThread(&worker));
+    iCoreApplication::postEvent(&a, new iEvent(iEvent::User));
+    iCoreApplication::postEvent(&b, new iEvent(iEvent::User));
+    auto adopt = [](Receiver* receiver) {
+        EXPECT_TRUE(receiver->moveToThread(iThread::currentThread()));
+        iCoreApplication::dispatchPostedEvents(receiver);
+    };
+    std::thread first(adopt, &a), second(adopt, &b);
+    EXPECT_TRUE(entered.tryAcquire(2, 3000));
+    worker.start();
+    EXPECT_TRUE(worker.isRunning());
+    // start() closed adoption admission even while earlier adopters are still running.
+    EXPECT_FALSE(c.moveToThread(iThread::currentThread()));
+    EXPECT_FALSE(worker.ran.tryAcquire(1, 20));
+    // Releasing only one adopter must still keep the restarted thread waiting.
+    resume.release(1);
+    EXPECT_FALSE(worker.ran.tryAcquire(1, 20));
+    resume.release(1);
+    first.join();
+    second.join();
+    EXPECT_TRUE(worker.ran.tryAcquire(1, 3000));
+    ASSERT_TRUE(worker.wait(3000));
+    EXPECT_EQ(1, a.count);
+    EXPECT_EQ(1, b.count);
+    // Both std::threads must have marked themselves stopped on exit.
+    EXPECT_TRUE(a.moveToThread(iThread::currentThread()));
+    EXPECT_TRUE(b.moveToThread(iThread::currentThread()));
+    EXPECT_TRUE(c.moveToThread(iThread::currentThread()));
+}
+
+TEST(ThreadLifetimeRegression, DestroyAfterStopCancelsEventsBeforeRestart)
+{
+    struct CountedEvent : iEvent {
+        explicit CountedEvent(int& count) : iEvent(User), count(count) {}
+        ~CountedEvent() override { ++count; }
+        int& count;
+    };
+    int deleted = 0;
+    iThread worker;
+    iObject* object = new iObject;
+    ASSERT_TRUE(object->moveToThread(&worker));
+    worker.start();
+    worker.exit();
+    ASSERT_TRUE(worker.wait(3000));
+    iCoreApplication::postEvent(object, new CountedEvent(deleted));
+    delete object;
+    ASSERT_EQ(1, deleted);
+    EXPECT_TRUE(iThread::get2(&worker)->postEventList.empty());
+}
+
+TEST(ThreadLifetimeRegression, BareThreadDestroyingStoppedObjectDoesNotAllocateThreadData)
+{
+    struct Worker : iThread {
+        iObject* plain = nullptr;
+        iObject* disconnected = nullptr;
+        int timer1 = 0;
+        int timer2 = 0;
+        void run() override {
+            plain = new iObject;
+            timer1 = plain->startTimer(60000);
+            disconnected = new iObject;
+            timer2 = disconnected->startTimer(60000);
+            iObject target;
+            iObject::connect(disconnected, &iObject::objectNameChanged, &target, [](iString) {});
+            iObject::disconnect(disconnected, nullptr, &target, nullptr);
+        }
+    } worker;
+
+    worker.start();
+    ASSERT_TRUE(worker.wait(3000));
+    ASSERT_NE(nullptr, worker.plain);
+    ASSERT_NE(nullptr, worker.disconnected);
+    ASSERT_GT(worker.timer1, 0);
+    ASSERT_GT(worker.timer2, 0);
+    iCoreApplication::postEvent(worker.plain, new iEvent(iEvent::User));
+
+    bool hadThreadData = true;
+    std::thread cleaner([&] {
+        delete worker.plain;
+        delete worker.disconnected;
+        hadThreadData = (iThreadData::current(false) != nullptr);
+    });
+    cleaner.join();
+    EXPECT_FALSE(hadThreadData);
+    EXPECT_TRUE(iThread::get2(&worker)->postEventList.empty());
+}
+
+TEST(ThreadLifetimeRegression, RejectedAdoptionDoesNotRaceActiveOwnerSetParent)
+{
+    struct Mutator : iThread {
+        iObject* parent = nullptr;
+        iObject* child = nullptr;
+        iSemaphore ready;
+        std::atomic<bool> stop{false};
+        void run() override {
+            parent = new iObject;
+            child = new iObject;
+            ready.release();
+            while (!stop.load(std::memory_order_acquire)) {
+                child->setParent(parent);
+                child->setParent(nullptr);
+            }
+            delete child;
+            delete parent;
+        }
+    } mutator;
+
+    mutator.start();
+    ASSERT_TRUE(mutator.ready.tryAcquire(1, 3000));
+    for (int i = 0; i < 2000; ++i)
+        EXPECT_FALSE(mutator.child->moveToThread(iThread::currentThread()));
+    mutator.stop.store(true, std::memory_order_release);
+    ASSERT_TRUE(mutator.wait(3000));
+}
+
 class ThreadDeletionObservedObject : public iObject {
 public:
     explicit ThreadDeletionObservedObject(std::atomic<xintptr>* deletedThread) : deletedThread(deletedThread) {}
@@ -176,6 +422,29 @@ TEST(ThreadLifetimeRegression, DeferredDeleteRunsOnOwnerBeforeExit)
     gate.leaveRun.release();
     EXPECT_TRUE(worker.wait(3000));
     EXPECT_EQ(ownerThread, deletedThread.load());
+}
+
+TEST(ThreadLifetimeRegression, FinalDeletionCanScheduleAnotherDeletion)
+{
+    DispatcherGate gate;
+    GatedDispatcherWorker worker(&gate);
+    std::atomic<xintptr> deletedThread(0);
+    auto* last = new ThreadDeletionObservedObject(&deletedThread);
+    auto* first = new iObject;
+    ASSERT_TRUE(first->moveToThread(&worker));
+    ASSERT_TRUE(last->moveToThread(&worker));
+    ASSERT_TRUE(iObject::connect(first, &iObject::destroyed, last,
+                                [last] { last->deleteLater(); }, DirectConnection));
+    worker.start();
+    EXPECT_TRUE(gate.ready.tryAcquire(1, 3000));
+    const xintptr owner = worker.threadHd();
+    EXPECT_TRUE(iObject::connect(worker.eventDispatcher(), &iObject::destroyed, first,
+                                [first] { first->deleteLater(); }, DirectConnection));
+    gate.leaveRun.release();
+    ASSERT_TRUE(worker.wait(3000));
+    EXPECT_EQ(owner, deletedThread.load());
+    if (!deletedThread.load())
+        delete last;
 }
 
 class IThreadAdvancedTest : public ::testing::Test {

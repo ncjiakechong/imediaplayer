@@ -7,6 +7,7 @@
 #include <core/thread/icondition.h>
 #include <core/thread/ithread.h>
 #include "kernel/itimerinfo.h"
+#include "thread/ieventdispatcher_generic.h"
 #include <vector>
 #include <chrono>
 
@@ -22,7 +23,10 @@ static void pumpEventsFor(int milliseconds)
 class TimerRegistrationProbe : public iObject {
 public:
     explicit TimerRegistrationProbe(iObject* target) : target(target), registered(-1) {}
-    void inspect() { registered = int(iThread::currentThread()->eventDispatcher()->registeredTimers(target).size()); }
+    void inspect() {
+        iEventDispatcher_generic* d = static_cast<iEventDispatcher_generic*>(iThread::currentThread()->eventDispatcher());
+        registered = d ? int(d->registeredTimers(target).size()) : -1;
+    }
     iObject* target;
     int registered;
 };
@@ -89,11 +93,84 @@ TEST(TimerRegression, TimerListKeepsExpiryOrderWhereverATimerGoes)
     timers.registerTimer(7, 30000 * msec, VeryCoarseTimer, &owner, 7);
 
     const xintptr expected[] = { 4, 2, 3, 5, 1, 6, 7 };
-    const std::list<iEventDispatcher::TimerInfo> order = timers.registeredTimers(&owner);
+    const std::list<iTimerInfoList::TimerInfo> order = timers.registeredTimers(&owner);
     ASSERT_EQ(sizeof(expected) / sizeof(expected[0]), order.size());
     size_t index = 0;
-    for (std::list<iEventDispatcher::TimerInfo>::const_iterator it = order.begin(); it != order.end(); ++it, ++index)
+    for (std::list<iTimerInfoList::TimerInfo>::const_iterator it = order.begin(); it != order.end(); ++it, ++index)
         EXPECT_EQ(expected[index], it->userdata) << "at " << index;
+}
+
+// Timers are found by ID even after firing moved them around the list.
+TEST(TimerRegression, TimerListFindsTimersByIdAfterTheyMove)
+{
+    const xint64 msec = 1000LL * 1000LL;
+    iObject owner;
+    iTimerInfoList timers;
+    int ids[6];
+    for (int i = 0; i < 6; ++i) {
+        // the even ones are due at once and move behind one another each time they fire
+        ids[i] = i + 1;
+        timers.registerTimer(ids[i], (i % 2) ? 10000 * msec : 0, PreciseTimer, &owner, i);
+    }
+    timers.activateTimers();
+    timers.activateTimers();
+
+    timers.unregisterTimer(ids[2]);
+    timers.unregisterTimer(ids[3]);
+    EXPECT_EQ(-1, timers.timerRemainingTime(ids[2]));
+    EXPECT_EQ(0, timers.timerRemainingTime(ids[0]));
+    EXPECT_GT(timers.timerRemainingTime(ids[1]), 0);
+
+    timers.unregisterTimer(ids[0]);
+    timers.registerTimer(ids[0], 5000 * msec, PreciseTimer, &owner, 10);
+    EXPECT_GT(timers.timerRemainingTime(ids[0]), 0);
+    EXPECT_EQ(4u, timers.registeredTimers(&owner).size());
+
+    timers.unregisterTimers(&owner);
+    EXPECT_TRUE(timers.registeredTimers(&owner).empty());
+}
+
+TEST(TimerRegression, ExhaustedTimerIdsFailCleanly)
+{
+    struct IdPoolGuard {
+        std::vector<int> ids;
+        void releaseAll() {
+            for (size_t i = 0; i < ids.size(); ++i)
+                iTimerInfoList::releaseTimerId(ids[i]);
+            ids.clear();
+        }
+        ~IdPoolGuard() { releaseAll(); }
+    } guard;
+
+    for (;;) {
+        int id = iTimerInfoList::allocateTimerId();
+        if (id < 0)
+            break;
+        guard.ids.push_back(id);
+    }
+    ASSERT_FALSE(guard.ids.empty());
+
+    iEventDispatcher_generic* dispatcher = static_cast<iEventDispatcher_generic*>(iEventDispatcher::instance());
+    ASSERT_NE(nullptr, dispatcher);
+
+    do {
+        iObject owner;
+        EXPECT_EQ(0, owner.startTimer(100));
+        EXPECT_EQ(0, owner.startPreciseTimer(1000000));
+        EXPECT_TRUE(dispatcher->registeredTimers(&owner).empty());
+        // Destroying owner while IDs are exhausted must not record or release -1.
+    } while (false);
+
+    // Invalid releases are ignored instead of corrupting the free list.
+    iTimerInfoList::releaseTimerId(0);
+    iTimerInfoList::releaseTimerId(-1);
+
+    guard.releaseAll();
+    iObject recovered;
+    const int id = recovered.startTimer(100);
+    EXPECT_GT(id, 0);
+    if (id > 0)
+        recovered.killTimer(id);
 }
 
 class ITimerTest : public ::testing::Test {

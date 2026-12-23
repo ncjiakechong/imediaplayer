@@ -10,7 +10,16 @@
 #include <core/kernel/iobject.h>
 #include <core/kernel/ieventloop.h>
 #include <core/kernel/ieventdispatcher.h>
+#include <core/kernel/itimer.h>
 #include <core/global/inamespace.h>
+#include <core/thread/ithread.h>
+#include <core/utils/isharedptr.h>
+#include "thread/ithread_p.h"
+#ifdef IBUILD_HAVE_GLIB
+#include "thread/ieventdispatcher_glib.h"
+#endif
+#include <thread>
+#include <vector>
 
 using namespace iShell;
 
@@ -313,3 +322,340 @@ TEST_F(ICoreApplicationTest, NestedDispatchKeepsOuterLoopValid) {
     EXPECT_EQ(1, tail.customEventCount);
     EXPECT_EQ(1, later.customEventCount);
 }
+
+namespace {
+
+// Count deliveries, not destructions: destroying the receiver cancels any duplicates.
+class PostedEventRecorder : public iObject {
+public:
+    bool event(iEvent* e) override {
+        if (e->type() < iEvent::User && e->type() != iEvent::Quit && e->type() != iEvent::DeferredDelete)
+            return iObject::event(e);
+        received.push_back(e->type());
+        return true;
+    }
+    std::vector<int> received;
+};
+
+class PostedEventRegression : public ::testing::Test {
+protected:
+    void SetUp() override {
+        iCoreApplication::dispatchPostedEvents(nullptr);
+    }
+};
+
+TEST_F(PostedEventRegression, NullEventLeavesReceiverAndQueueUntouched) {
+    PostedEventRecorder receiver;
+    iCoreApplication::postEvent(&receiver, nullptr);
+    iCoreApplication::dispatchPostedEvents(&receiver);
+    EXPECT_TRUE(receiver.received.empty());
+    EXPECT_TRUE(iThreadData::current()->canWaitLocked());
+}
+
+TEST_F(PostedEventRegression, QuitCoalescesFromFirstPostAndRearmsOnDelivery) {
+    PostedEventRecorder receiver;
+    for (int round = 1; round <= 2; ++round) {
+        iCoreApplication::postEvent(&receiver, new iEvent(iEvent::Quit));
+        iCoreApplication::postEvent(&receiver, new iEvent(iEvent::Quit));
+        iCoreApplication::dispatchPostedEvents(&receiver);
+        EXPECT_EQ(std::vector<int>(round, iEvent::Quit), receiver.received);
+    }
+}
+
+TEST_F(PostedEventRegression, ConcurrentQuitAndDeferredDeleteCoalesceIndependently) {
+    PostedEventRecorder receiver;
+    receiver.deleteLater();
+    std::vector<std::thread> producers;
+    for (int i = 0; i < 4; ++i) {
+        producers.emplace_back([&receiver] {
+            for (int j = 0; j < 100; ++j) {
+                receiver.deleteLater();
+                iCoreApplication::postEvent(&receiver, new iEvent(iEvent::Quit));
+            }
+        });
+    }
+    for (auto& producer : producers)
+        producer.join();
+
+    iCoreApplication::dispatchPostedEvents(&receiver, iEvent::Quit);
+    // A direct post bypasses deleteLater()'s allocation check but shares its flag.
+    iCoreApplication::postEvent(&receiver, new iDeferredDeleteEvent());
+    iCoreApplication::dispatchPostedEvents(&receiver, iEvent::DeferredDelete);
+    EXPECT_EQ((std::vector<int>{iEvent::Quit, iEvent::DeferredDelete}), receiver.received);
+}
+
+TEST_F(PostedEventRegression, LastSharedReferenceCanPostDeleteWithAnotherEventPending) {
+    iObject observer;
+    bool destroyed = false;
+    iObject* receiver = new iObject;
+    iSharedPtr<iObject> owner(receiver, &iObject::deleteLater);
+    iObject::connect(receiver, &iObject::destroyed, &observer, [&] { destroyed = true; });
+    iCoreApplication::postEvent(receiver, new iEvent(iEvent::User));
+    owner.reset(); // the strong count is zero, but the object is still alive
+    EXPECT_FALSE(destroyed);
+    iCoreApplication::dispatchPostedEvents(nullptr, iEvent::DeferredDelete);
+    EXPECT_TRUE(destroyed);
+    if (!destroyed)
+        delete receiver;
+}
+
+TEST_F(PostedEventRegression, DestructionCancelsOnceAndRejectsReentrantPosts) {
+    struct Counted : iEvent {
+        explicit Counted(int& count) : iEvent(User), count(count) {}
+        ~Counted() override { ++count; }
+        int& count;
+    };
+    iObject observer;
+    int deleted = 0;
+    iObject* receiver = new iObject;
+    iCoreApplication::postEvent(receiver, new Counted(deleted));
+    ASSERT_TRUE(iObject::connect(receiver, &iObject::destroyed, &observer, [&](iObject* closing) {
+        EXPECT_EQ(1, deleted);
+        iCoreApplication::postEvent(closing, new Counted(deleted));
+        EXPECT_EQ(2, deleted); // rejected immediately, not by a second cleanup
+    }));
+    delete receiver;
+    EXPECT_EQ(2, deleted);
+    EXPECT_TRUE(iThreadData::current()->canWaitLocked());
+}
+
+TEST_F(PostedEventRegression, FilteredDispatchReclaimsSlotsAndRestoresPriority) {
+    PostedEventRecorder receiver;
+    iPostEventList& queue = iThreadData::current()->postEventList;
+    const int initialSize = queue.size();
+    for (int i = 0; i < 100; ++i) {
+        iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User));
+        iCoreApplication::dispatchPostedEvents(&receiver);
+    }
+    EXPECT_EQ(initialSize, queue.size());
+    receiver.received.clear();
+
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User + 1), LowEventPriority);
+    iCoreApplication::dispatchPostedEvents(&receiver, iEvent::User);
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User + 2), HighEventPriority);
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User + 3), HighEventPriority);
+    iCoreApplication::dispatchPostedEvents(&receiver);
+    EXPECT_EQ((std::vector<int>{iEvent::User + 2, iEvent::User + 3, iEvent::User + 1}), receiver.received);
+}
+
+class PostingDuringDispatch : public PostedEventRecorder {
+public:
+    bool event(iEvent* e) override {
+        if (e->type() == iEvent::User) {
+            iCoreApplication::postEvent(this, new iEvent(iEvent::User + 2), HighEventPriority);
+            // The nested pass drains the intake but does not deliver the new event.
+            iCoreApplication::dispatchPostedEvents(nullptr, iEvent::DeferredDelete);
+        }
+        return PostedEventRecorder::event(e);
+    }
+};
+
+TEST_F(PostedEventRegression, NestedFilteredPassCannotExtendOuterBatch) {
+    PostingDuringDispatch receiver;
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User));
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User + 1));
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_EQ((std::vector<int>{iEvent::User, iEvent::User + 1}), receiver.received);
+    EXPECT_FALSE(iThreadData::current()->canWaitLocked());
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_EQ((std::vector<int>{iEvent::User, iEvent::User + 1, iEvent::User + 2}), receiver.received);
+}
+
+TEST_F(PostedEventRegression, NestedGrowthDoesNotInvalidateOuterCursor) {
+    struct Receiver : PostedEventRecorder {
+        PostedEventRecorder nested;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::User) {
+                for (int i = 0; i < 4096; ++i)
+                    iCoreApplication::postEvent(&nested, new iEvent(iEvent::User + i), i % 4);
+                iCoreApplication::dispatchPostedEvents(&nested);
+            }
+            return PostedEventRecorder::event(e);
+        }
+    } receiver;
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User));
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User + 1));
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_EQ((std::vector<int>{iEvent::User, iEvent::User + 1}), receiver.received);
+    ASSERT_EQ(4096u, receiver.nested.received.size());
+    for (int i = 0; i < 4096; ++i)
+        ASSERT_EQ(iEvent::User + 3 - i / 1024 + 4 * (i % 1024), receiver.nested.received[i]);
+}
+
+TEST_F(PostedEventRegression, HigherPriorityAppendedBehindProtectedSlotsRunsFirstNextPass) {
+    PostingDuringDispatch receiver;
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User + 3), HighEventPriority);
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User));
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User + 1), LowEventPriority);
+    iCoreApplication::dispatchPostedEvents(&receiver, iEvent::User);
+    EXPECT_EQ((std::vector<int>{iEvent::User}), receiver.received);
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_EQ((std::vector<int>{iEvent::User, iEvent::User + 3, iEvent::User + 2, iEvent::User + 1}),
+              receiver.received);
+}
+
+TEST_F(PostedEventRegression, NestedBatchesKeepOlderEqualPriorityEventsFirst) {
+    class Receiver : public PostedEventRecorder {
+    public:
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::User) {
+                iCoreApplication::postEvent(this, new iEvent(iEvent::User + 1));
+                iCoreApplication::postEvent(this, new iEvent(iEvent::User + 2), LowEventPriority);
+                iCoreApplication::dispatchPostedEvents(this, iEvent::User + 1);
+                iCoreApplication::postEvent(this, new iEvent(iEvent::User + 5), HighEventPriority);
+                iCoreApplication::dispatchPostedEvents(this, iEvent::User + 9);
+                return true;
+            }
+            if (e->type() == iEvent::User + 1) {
+                // Drain high and normal behind the still-protected low event.
+                iCoreApplication::postEvent(this, new iEvent(iEvent::User + 3), HighEventPriority);
+                iCoreApplication::postEvent(this, new iEvent(iEvent::User + 4));
+                iCoreApplication::dispatchPostedEvents(this, iEvent::User + 9);
+                return true;
+            }
+            return PostedEventRecorder::event(e);
+        }
+    } receiver;
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User));
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_TRUE(receiver.received.empty());
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_EQ((std::vector<int>{iEvent::User + 3, iEvent::User + 5, iEvent::User + 4, iEvent::User + 2}),
+              receiver.received);
+}
+
+TEST_F(PostedEventRegression, TakingAnotherReceiverCannotClaimAPublishersWakeup) {
+    iThreadData* data = iThreadData::current();
+    PostedEventRecorder target;
+    {
+        PostedEventRecorder removed;
+        removed.deleteLater();
+        iCoreApplication::dispatchPostedEvents(nullptr);
+        ASSERT_TRUE(data->canWaitLocked());
+        iCoreApplication::postEvent(&target, new iEvent(iEvent::User));
+        // Model a publisher paused after linking the event, before checking
+        // canWait. Destruction drains that intake on the owner's prepare path.
+        data->canWait = 1;
+    }
+    EXPECT_TRUE(data->canWait.testAndSet(1, 0));
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_EQ((std::vector<int>{iEvent::User}), target.received);
+}
+
+TEST_F(PostedEventRegression, NestedFullPassConsumesFilteredTailOnlyOnce) {
+    class NestedReceiver : public PostedEventRecorder {
+    public:
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::User) {
+                iCoreApplication::dispatchPostedEvents(nullptr);
+                // A long-lived inner loop must not accumulate a tombstone for
+                // every event it handles beyond the outer frame's snapshot.
+                iPostEventList& queue = iThreadData::current()->postEventList;
+                const int protectedSize = queue.size();
+                PostedEventRecorder inner;
+                for (int i = 0; i < 32; ++i) {
+                    iCoreApplication::postEvent(&inner, new iEvent(iEvent::User));
+                    iCoreApplication::dispatchPostedEvents(&inner);
+                }
+                EXPECT_EQ(32u, inner.received.size());
+                EXPECT_EQ(protectedSize, queue.size());
+            }
+            return PostedEventRecorder::event(e);
+        }
+    } receiver;
+    PostedEventRecorder tail;
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User));
+    iCoreApplication::postEvent(&tail, new iEvent(iEvent::User + 1));
+    iCoreApplication::dispatchPostedEvents(&receiver);
+    EXPECT_EQ((std::vector<int>{iEvent::User + 1}), tail.received);
+    iCoreApplication::postEvent(&tail, new iEvent(iEvent::User + 2));
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_EQ((std::vector<int>{iEvent::User + 1, iEvent::User + 2}), tail.received);
+}
+
+void checkScopeExit(iEventDispatcher& dispatcher) {
+    PostedEventRecorder receiver;
+    iThreadData* data = iThreadData::current();
+    {
+        iScopedScopeLevelCounter callback(data);
+        receiver.deleteLater();
+        EXPECT_TRUE(dispatcher.processEvents(iEventLoop::AllEvents));
+        EXPECT_TRUE(receiver.received.empty());
+        EXPECT_TRUE(data->canWaitLocked());
+    }
+    EXPECT_FALSE(data->canWaitLocked());
+    EXPECT_TRUE(dispatcher.processEvents(iEventLoop::AllEvents));
+    EXPECT_EQ((std::vector<int>{iEvent::DeferredDelete}), receiver.received);
+    EXPECT_TRUE(data->canWaitLocked());
+}
+
+TEST_F(PostedEventRegression, DeferredDeleteBecomesRunnableOnScopeExitWithoutAnotherPost) {
+    checkScopeExit(*iEventDispatcher::instance());
+#ifdef IBUILD_HAVE_GLIB
+    iEventDispatcher_Glib glib;
+    checkScopeExit(glib);
+#endif
+}
+
+TEST_F(PostedEventRegression, DeletePostedBeforeExecWakesOnFirstLoopEntry) {
+    PostedEventRecorder receiver;
+    iEventLoop loop;
+    receiver.deleteLater();
+    loop.processEvents(); // consume the wakeup while still at loop level zero
+    EXPECT_TRUE(receiver.received.empty());
+    EXPECT_TRUE(iThreadData::current()->canWaitLocked());
+
+    iTimer stop;
+    stop.setSingleShot(true);
+    ASSERT_TRUE(iObject::connect(&stop, &iTimer::timeout, &loop, [&] { loop.exit(); }));
+    stop.start(0);
+    ASSERT_TRUE(stop.isActive());
+    EXPECT_EQ(0, loop.exec());
+    EXPECT_EQ((std::vector<int>{iEvent::DeferredDelete}), receiver.received);
+}
+
+TEST_F(PostedEventRegression, RemovingDeepestDeferredDeleteDoesNotKeepDispatcherAwake) {
+    PostedEventRecorder shallow;
+    shallow.deleteLater();
+    iThreadData* data = iThreadData::current();
+    {
+        PostedEventRecorder deep;
+        {
+            iScopedScopeLevelCounter callback(data);
+            deep.deleteLater();
+            iCoreApplication::dispatchPostedEvents(nullptr);
+            EXPECT_TRUE(data->canWaitLocked());
+        }
+        EXPECT_FALSE(data->canWaitLocked());
+    }
+    EXPECT_TRUE(data->canWaitLocked());
+    iCoreApplication::dispatchPostedEvents(nullptr, iEvent::DeferredDelete);
+    EXPECT_EQ((std::vector<int>{iEvent::DeferredDelete}), shallow.received);
+}
+
+TEST_F(PostedEventRegression, MigrationDoesNotCarryTheOldThreadsScopeDepth) {
+    class Receiver : public iObject {
+    public:
+        int loop = -1, scope = -1;
+        bool event(iEvent* e) override {
+            if (e->type() != iEvent::DeferredDelete)
+                return iObject::event(e);
+            auto* deletion = static_cast<iDeferredDeleteEvent*>(e);
+            loop = deletion->loopLevel();
+            scope = deletion->scopeLevel();
+            return true;
+        }
+    } receiver;
+    iThread* here = iThread::currentThread();
+    {
+        iScopedScopeLevelCounter callback(iThreadData::current());
+        receiver.deleteLater();
+        ASSERT_TRUE(receiver.moveToThread(nullptr));
+    }
+    ASSERT_TRUE(receiver.moveToThread(here));
+    iCoreApplication::dispatchPostedEvents(nullptr, iEvent::DeferredDelete);
+    EXPECT_EQ(0, receiver.loop);
+    EXPECT_EQ(0, receiver.scope);
+}
+
+} // namespace

@@ -12,6 +12,7 @@
 
 #include <ctime>
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <sys/types.h>
 
@@ -46,13 +47,31 @@
 
 namespace iShell {
 
+// Distinguish a registered null userdata from an unregistered iPollFD (_private == nullptr).
+static char s_nullUserdataSentinel;
+static inline void* encodeUserdata(void* userdata) { return userdata ? userdata : &s_nullUserdataSentinel; }
+static inline void* decodeUserdata(void* encoded) { return (encoded == &s_nullUserdataSentinel) ? IX_NULLPTR : encoded; }
+
+// Not static: the kqueue backend leaves it unused.
+inline int timeoutNsToMs(xint64 timeout)
+{
+    if (timeout < 0)
+        return -1;
+    if (timeout >= INT_MAX * 1000000LL)
+        return INT_MAX;
+    return static_cast<int>((timeout + 999999LL) / 1000000LL);
+}
+
 #ifdef IX_OS_WIN
 
+class iPoller::Backend {
 static int poll_rest (iPollFD *msg_fd,
            HANDLE  *handles,
            iPollFD *handle_to_fd[],
            int     nhandles,
-           xint64     timeout)
+           xint64     timeout,
+           ReadyCallback onReady,
+           void* context)
 {
     DWORD ready;
     iPollFD *f;
@@ -86,7 +105,9 @@ static int poll_rest (iPollFD *msg_fd,
     else if (ready == WAIT_TIMEOUT || ready == WAIT_IO_COMPLETION)
         return 0;
     else if (msg_fd != IX_NULLPTR && ready == WAIT_OBJECT_0 + nhandles) {
-        msg_fd->revents |= IX_IO_IN;
+        msg_fd->pfd.revents |= IX_IO_IN;
+        if (onReady)
+            onReady(msg_fd, decodeUserdata(msg_fd->_private), context);
 
         /* If we have a timeout, or no handles to poll, be satisfied
         * with just noticing we have messages waiting.
@@ -97,11 +118,13 @@ static int poll_rest (iPollFD *msg_fd,
         /* If no timeout and handles to poll, recurse to poll them,
         * too.
         */
-        recursed_result = poll_rest (IX_NULLPTR, handles, handle_to_fd, nhandles, 0);
+        recursed_result = poll_rest (IX_NULLPTR, handles, handle_to_fd, nhandles, 0, onReady, context);
         return (recursed_result == -1) ? -1 : 1 + recursed_result;
     } else if (ready >= WAIT_OBJECT_0 && ready < WAIT_OBJECT_0 + nhandles) {
         f = handle_to_fd[ready - WAIT_OBJECT_0];
-        f->revents = f->events;
+        f->pfd.revents = f->pfd.events;
+        if (onReady)
+            onReady(f, decodeUserdata(f->_private), context);
 
         /* If no timeout and polling several handles, recurse to poll
         * the rest of them.
@@ -116,7 +139,7 @@ static int poll_rest (iPollFD *msg_fd,
               shorter_handle_to_fd = &handle_to_fd[ready - WAIT_OBJECT_0 + 1];
               shorter_nhandles = nhandles - (ready - WAIT_OBJECT_0 + 1);
 
-            recursed_result = poll_rest (IX_NULLPTR, shorter_handles, shorter_handle_to_fd, shorter_nhandles, 0);
+            recursed_result = poll_rest (IX_NULLPTR, shorter_handles, shorter_handle_to_fd, shorter_nhandles, 0, onReady, context);
             return (recursed_result == -1) ? -1 : 1 + recursed_result;
         }
 
@@ -126,7 +149,6 @@ static int poll_rest (iPollFD *msg_fd,
     return 0;
 }
 
-class iPollerWin32 {
 public:
     int addFd(iPollFD* fd) {
         m_fds.push_back(fd);
@@ -135,6 +157,7 @@ public:
 
     int removeFd(iPollFD* fd) {
         m_disabledFds.erase(fd);
+        fd->pfd.revents = 0;
         for (std::vector<iPollFD*>::iterator it = m_fds.begin(); it != m_fds.end(); ++it) {
             if (*it == fd) {
                 m_fds.erase(it);
@@ -160,7 +183,7 @@ public:
         return 0;
     }
 
-    int wait(xint64 timeout) {
+    int wait(xint64 timeout, ReadyCallback onReady, void* context) {
         HANDLE handles[MAXIMUM_WAIT_OBJECTS];
         iPollFD *handle_to_fd[MAXIMUM_WAIT_OBJECTS];
         iPollFD *msg_fd = IX_NULLPTR;
@@ -171,28 +194,28 @@ public:
         for (size_t idx = 0; idx < nfds; ++idx) {
             iPollFD* f = m_fds[idx];
             if (m_disabledFds.count(f)) {
-                f->revents = 0;
+                f->pfd.revents = 0;
                 continue;
             }
-            if (f->fd == IX_WIN32_MSG_HANDLE && (f->events & IX_IO_IN)) {
+            if (f->pfd.fd == IX_WIN32_MSG_HANDLE && (f->pfd.events & IX_IO_IN)) {
                 msg_fd = f;
-            } else if (f->fd > 0) {
+            } else if (f->pfd.fd > 0) {
                 if (nhandles == MAXIMUM_WAIT_OBJECTS) {
                     ilog_warn ("Too many handles to wait for!");
                     break;
                 } else {
                   handle_to_fd[nhandles] = f;
-                  handles[nhandles++] = (HANDLE) f->fd;
+                  handles[nhandles++] = (HANDLE) f->pfd.fd;
                 }
             }
-            f->revents = 0;
+            f->pfd.revents = 0;
         }
 
         // change ns to ms
-        if (timeout == -1) {
+        if (timeout < 0) {
             timeout = INFINITE;
         } else {
-            timeout = (timeout + 999999LL) / (1000LL * 1000LL);
+            timeout = timeoutNsToMs(timeout);
         }
 
         /* Polling for several things? */
@@ -200,25 +223,25 @@ public:
             /* First check if one or several of them are immediately
             * available
             */
-            retval = poll_rest (msg_fd, handles, handle_to_fd, nhandles, 0);
+            retval = poll_rest (msg_fd, handles, handle_to_fd, nhandles, 0, onReady, context);
 
             /* If not, and we have a significant timeout, poll again with
             * timeout then. Note that this will return indication for only
             * one event, or only for messages.
             */
             if (retval == 0 && (timeout == INFINITE || timeout > 0))
-                retval = poll_rest (msg_fd, handles, handle_to_fd, nhandles, timeout);
+                retval = poll_rest (msg_fd, handles, handle_to_fd, nhandles, timeout, onReady, context);
         } else {
             /* Just polling for one thing, so no need to check first if
             * available immediately
             */
-            retval = poll_rest (msg_fd, handles, handle_to_fd, nhandles, timeout);
+            retval = poll_rest (msg_fd, handles, handle_to_fd, nhandles, timeout, onReady, context);
         }
 
         if (retval == -1) {
             for (size_t idx = 0; idx < nfds; ++idx) {
                 iPollFD* f = m_fds[idx];
-                f->revents = 0;
+                f->pfd.revents = 0;
             }
         }
 
@@ -240,11 +263,11 @@ private:
 
 #endif 
 
-#if !defined(IX_OS_WIN) 
+#if !defined(IX_OS_WIN) && !defined(IX_OS_LINUX) && !defined(IX_OS_MACOS) && !defined(IX_OS_FREEBSD) && !defined(IX_OS_DARWIN) && !defined(IX_OS_BSD4)
 // Common poll/ppoll implementation for non-windows platforms (Linux Fallback, QNX, etc)
 // Note: Linux uses Epoll class below, Mac uses Kqueue class below. This is strictly fallback.
 
-class iPollerPoll {
+class iPoller::Backend {
 public:
     int addFd(iPollFD* fd) {
         m_fds.push_back(fd);
@@ -253,6 +276,7 @@ public:
 
     int removeFd(iPollFD* fd) {
         m_disabledFds.erase(fd);
+        fd->pfd.revents = 0;
         for (std::list<iPollFD*>::iterator it = m_fds.begin(); it != m_fds.end(); ++it) {
             if (*it != fd) continue;
 
@@ -276,15 +300,15 @@ public:
         return 0;
     }
 
-    int wait(xint64 timeout) {
+    int wait(xint64 timeout, ReadyCallback onReady, void* context) {
         if (m_fds.size() > m_pollFds.size())
             m_pollFds.resize(m_fds.size());
 
         size_t i = 0;
         for (std::list<iPollFD*>::iterator it = m_fds.begin(); it != m_fds.end(); ++it, ++i) {
             bool disabledFd = !m_disabledFds.empty() && (m_disabledFds.count(*it) > 0);
-            m_pollFds[i].fd = !disabledFd ? (*it)->fd : -1;
-            m_pollFds[i].events = !disabledFd ? (*it)->events : 0;
+            m_pollFds[i].fd = !disabledFd ? (*it)->pfd.fd : -1;
+            m_pollFds[i].events = !disabledFd ? (*it)->pfd.events : 0;
             m_pollFds[i].revents = 0;
         }
 
@@ -303,30 +327,33 @@ public:
         #else
         // Standard poll fallback (e.g. Mac/BSD if Kqueue fails, though we use Kqueue class)
         // Convert timeout to ms
-        int ms = (timeout == -1) ? -1 : (timeout + 999999LL) / 1000000LL;
+        const int ms = timeoutNsToMs(timeout);
         ret = ::poll(m_pollFds.data(), nfds, ms);
         #endif
 
-        if (ret <= 0) return ret;
+        if (ret < 0) return ret;
 
         i = 0;
         for (std::list<iPollFD*>::iterator it = m_fds.begin(); it != m_fds.end(); ++it, ++i) {
-            (*it)->revents = m_pollFds[i].revents;
+            iPollFD* fd = *it;
+            fd->pfd.revents = m_pollFds[i].revents;
+            if (onReady && fd->pfd.revents)
+                onReady(fd, decodeUserdata(fd->_private), context);
         }
         return ret;
     }
 
 private:
    std::list<iPollFD*> m_fds;
-   std::vector<iPollFD> m_pollFds;
+   std::vector<struct pollfd> m_pollFds;
    std::unordered_set<iPollFD*> m_disabledFds;
 };
 #endif
 
 #if defined(IX_OS_LINUX)
-class iPollerEpoll {
+class iPoller::Backend {
 public:
-    iPollerEpoll() : m_epfd(-1) {
+    Backend() : m_epfd(-1), m_ready(0) {
         m_epfd = epoll_create1(EPOLL_CLOEXEC);
         if (m_epfd < 0) {
              ilog_error("epoll_create1 failed");
@@ -334,66 +361,67 @@ public:
         m_events.resize(16);
     }
 
-    ~iPollerEpoll() {
+    ~Backend() {
         if (m_epfd >= 0) ::close(m_epfd);
     }
 
     int addFd(iPollFD* fd) {
-        m_fds.push_back(fd);
         struct epoll_event ev;
-        ev.events = fd->events; 
+        ev.events = static_cast<unsigned short>(fd->pfd.events);
         ev.data.ptr = fd;
-        return epoll_ctl(m_epfd, EPOLL_CTL_ADD, fd->fd, &ev);
+        return epoll_ctl(m_epfd, EPOLL_CTL_ADD, fd->pfd.fd, &ev);
     }
 
     int removeFd(iPollFD* fd) {
-        for (std::list<iPollFD*>::iterator it = m_fds.begin(); it != m_fds.end(); ++it) {
-            if (*it == fd) {
-                m_fds.erase(it);
-                break;
-            }
+        for (int i = 0; i < m_ready; ++i) {
+            if (m_events[i].data.ptr == fd)
+                m_events[i].data.ptr = IX_NULLPTR;
         }
-        return epoll_ctl(m_epfd, EPOLL_CTL_DEL, fd->fd, IX_NULLPTR);
+        fd->pfd.revents = 0;
+        return disableFd(fd);
     }
 
     int updateFd(iPollFD* fd) {
         struct epoll_event ev;
-        ev.events = fd->events;
+        ev.events = static_cast<unsigned short>(fd->pfd.events);
         ev.data.ptr = fd;
-        return epoll_ctl(m_epfd, EPOLL_CTL_MOD, fd->fd, &ev);
+        return epoll_ctl(m_epfd, EPOLL_CTL_MOD, fd->pfd.fd, &ev);
     }
 
     int disableFd(iPollFD* fd) {
-        struct epoll_event ev;
-        ev.events = 0;
-        ev.data.ptr = fd;
-        return epoll_ctl(m_epfd, EPOLL_CTL_MOD, fd->fd, &ev);
+        if (!fd->_private)
+            return -1;
+        // epoll reports HUP and ERR even with an empty interest mask.
+        const int ret = epoll_ctl(m_epfd, EPOLL_CTL_DEL, fd->pfd.fd, IX_NULLPTR);
+        return ret < 0 && errno == ENOENT ? 0 : ret;
     }
 
     int enableFd(iPollFD* fd) {
-        struct epoll_event ev;
-        ev.events = fd->events;
-        ev.data.ptr = fd;
-        return epoll_ctl(m_epfd, EPOLL_CTL_MOD, fd->fd, &ev);
+        if (!fd->_private)
+            return -1;
+        const int ret = addFd(fd);
+        return ret < 0 && errno == EEXIST ? updateFd(fd) : ret;
     }
 
-    int wait(xint64 timeout) {
-        // Clear revents for all fds
-        for (std::list<iPollFD*>::iterator it = m_fds.begin(); it != m_fds.end(); ++it) {
-            (*it)->revents = 0;
+    int wait(xint64 timeout, ReadyCallback onReady, void* context) {
+        // Clear revents for the fds that reported events last round
+        for (int i = 0; i < m_ready; ++i) {
+            iPollFD* fd = (iPollFD*)m_events[i].data.ptr;
+            if (fd) fd->pfd.revents = 0;
         }
+        m_ready = 0;
 
-        int ms = -1;
-        if (timeout >= 0) {
-             ms = (timeout + 999999LL) / 1000000LL;
-        }
+        const int ms = timeoutNsToMs(timeout);
 
         int nfds = epoll_wait(m_epfd, m_events.data(), m_events.size(), ms);
         if (nfds < 0) return -1;
+        m_ready = nfds;
 
         for (int i=0; i<nfds; ++i) {
             iPollFD* fd = (iPollFD*)m_events[i].data.ptr;
-            if (fd) fd->revents = m_events[i].events;
+            if (!fd) continue;
+            fd->pfd.revents = static_cast<short>(m_events[i].events);
+            if (onReady) onReady(fd, decodeUserdata(fd->_private), context);
         }
 
         if (nfds >= (int)m_events.size()) {
@@ -406,14 +434,14 @@ public:
 private:
     int m_epfd;
     std::vector<struct epoll_event> m_events;
-    std::list<iPollFD*> m_fds;
+    int m_ready;
 };
 #endif 
 
 #if defined(IX_OS_MACOS) || defined(IX_OS_FREEBSD) || defined(IX_OS_DARWIN) || defined(IX_OS_BSD4)
-class iPollerKqueue {
+class iPoller::Backend {
 public:
-    iPollerKqueue() : m_kqfd(-1) {
+    Backend() : m_kqfd(-1) {
         m_kqfd = kqueue();
         if (m_kqfd < 0) {
              ilog_error("kqueue failed");
@@ -427,7 +455,7 @@ public:
         m_active.reserve(16);
     }
 
-    ~iPollerKqueue() {
+    ~Backend() {
         if (m_kqfd >= 0) ::close(m_kqfd);
     }
 
@@ -436,54 +464,51 @@ public:
     // per-fd disable/enable dance the dispatcher performs on every loop
     // iteration (for priority filtering) into one syscall instead of 2*N.
     int addFd(iPollFD* fd) {
-        fd->revents = 0;
-        queueChange(fd->fd, EVFILT_READ,  EV_ADD | ((fd->events & IX_IO_IN)  ? EV_ENABLE : EV_DISABLE), fd);
-        queueChange(fd->fd, EVFILT_WRITE, EV_ADD | ((fd->events & IX_IO_OUT) ? EV_ENABLE : EV_DISABLE), fd);
+        fd->pfd.revents = 0;
+        queueChange(fd->pfd.fd, EVFILT_READ,  EV_ADD | ((fd->pfd.events & IX_IO_IN)  ? EV_ENABLE : EV_DISABLE), fd);
+        // Skip pre-adding EVFILT_WRITE for null-userdata fds (e.g. a wakeup
+        // kqueue/pipe fd) unless IX_IO_OUT is requested, avoiding an EV_ERROR
+        // receipt; updateFd() still adds EVFILT_WRITE on demand if enabled later.
+        if (decodeUserdata(fd->_private) || (fd->pfd.events & IX_IO_OUT))
+            queueChange(fd->pfd.fd, EVFILT_WRITE, EV_ADD | ((fd->pfd.events & IX_IO_OUT) ? EV_ENABLE : EV_DISABLE), fd);
         return 0;
     }
 
     int removeFd(iPollFD* fd) {
-        // Removal is applied synchronously so a fd the caller is about to free
-        // can never deliver an event with a dangling udata pointer. Flush the
-        // queued changes first to preserve submission order relative to the
-        // delete.
-        flushChanges();
+        fd->pfd.revents = 0;
 
         for (std::vector<iPollFD*>::iterator it = m_active.begin(); it != m_active.end(); ) {
             if (*it == fd) it = m_active.erase(it);
             else ++it;
         }
 
-        struct kevent kev[2];
-        EV_SET(&kev[0], fd->fd, EVFILT_READ, EV_DELETE, 0, 0, fd);
-        EV_SET(&kev[1], fd->fd, EVFILT_WRITE, EV_DELETE, 0, 0, fd);
-        kevent(m_kqfd, kev, sizeof(kev) / sizeof(kev[0]), IX_NULLPTR, 0, IX_NULLPTR);
-        return 0;
+        // Apply both deletes after earlier changes, before the caller frees fd.
+        queueChange(fd->pfd.fd, EVFILT_READ, EV_DELETE, fd);
+        queueChange(fd->pfd.fd, EVFILT_WRITE, EV_DELETE, fd);
+        return flushChanges();
     }
 
     int updateFd(iPollFD* fd) {
-        queueChange(fd->fd, EVFILT_READ,  (fd->events & IX_IO_IN)  ? EV_ENABLE : EV_DISABLE, fd);
-        queueChange(fd->fd, EVFILT_WRITE, (fd->events & IX_IO_OUT) ? EV_ENABLE : EV_DISABLE, fd);
+        queueChange(fd->pfd.fd, EVFILT_READ,  (fd->pfd.events & IX_IO_IN)  ? (EV_ADD | EV_ENABLE) : EV_DISABLE, fd);
+        queueChange(fd->pfd.fd, EVFILT_WRITE, (fd->pfd.events & IX_IO_OUT) ? (EV_ADD | EV_ENABLE) : EV_DISABLE, fd);
         return 0;
     }
 
     int disableFd(iPollFD* fd) {
-        queueChange(fd->fd, EVFILT_READ,  EV_DISABLE, fd);
-        queueChange(fd->fd, EVFILT_WRITE, EV_DISABLE, fd);
+        queueChange(fd->pfd.fd, EVFILT_READ,  EV_DISABLE, fd);
+        queueChange(fd->pfd.fd, EVFILT_WRITE, EV_DISABLE, fd);
         return 0;
     }
 
     int enableFd(iPollFD* fd) {
-        queueChange(fd->fd, EVFILT_READ,  (fd->events & IX_IO_IN)  ? EV_ENABLE : EV_DISABLE, fd);
-        queueChange(fd->fd, EVFILT_WRITE, (fd->events & IX_IO_OUT) ? EV_ENABLE : EV_DISABLE, fd);
-        return 0;
+        return updateFd(fd);
     }
 
-    int wait(xint64 timeout) {
+    int wait(xint64 timeout, ReadyCallback onReady, void* context) {
         // Clear revents only for the fds that actually reported events last
         // round, instead of walking the whole fd set on every wait.
         for (size_t i = 0; i < m_active.size(); ++i)
-            m_active[i]->revents = 0;
+            m_active[i]->pfd.revents = 0;
         m_active.clear();
 
         struct timespec ts;
@@ -494,50 +519,60 @@ public:
             pts = &ts;
         }
 
-        // The eventlist must also have room for any per-change error receipts
-        // produced by the queued changelist.
-        if (m_events.size() < m_changes.size() + 16)
-            m_events.resize(m_changes.size() + 16);
+        int nfds = 0;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            // The eventlist must also have room for any per-change error receipts
+            // produced by the queued changelist.
+            if (m_events.size() < m_changes.size() + 16)
+                m_events.resize(m_changes.size() + 16);
 
-        struct kevent* changes = m_changes.empty() ? IX_NULLPTR : m_changes.data();
-        int nchanges = (int)m_changes.size();
-        int nfds = kevent(m_kqfd, changes, nchanges, m_events.data(), (int)m_events.size(), pts);
-        m_changes.clear();
-        if (nfds < 0) return -1;
+            struct kevent* changes = m_changes.empty() ? IX_NULLPTR : m_changes.data();
+            int nchanges = (int)m_changes.size();
+            nfds = kevent(m_kqfd, changes, nchanges, m_events.data(), (int)m_events.size(), pts);
+            m_changes.clear();
+            if (nfds < 0) return -1;
 
-        int ready = 0;
-        for (int i = 0; i < nfds; ++i) {
-            // EV_ERROR entries are receipts for changelist operations that
-            // failed (e.g. enabling a filter on an already-removed fd); they are
-            // not I/O conditions. Real socket errors/disconnects arrive as
-            // EV_EOF on the read/write filter, handled below.
-            if (m_events[i].flags & EV_ERROR)
-                continue;
+            for (int i = 0; i < nfds; ++i) {
+                // EV_ERROR entries are receipts for changelist operations that
+                // failed (e.g. enabling a filter on an already-removed fd); they are
+                // not I/O conditions. Real socket errors/disconnects arrive as
+                // EV_EOF on the read/write filter, handled below.
+                if (m_events[i].flags & EV_ERROR)
+                    continue;
 
-            iPollFD* fd = (iPollFD*)m_events[i].udata;
-            if (!fd) continue;
+                iPollFD* fd = (iPollFD*)m_events[i].udata;
+                if (!fd) continue;
 
-            if (fd->revents == 0)
-                m_active.push_back(fd);
+                if (fd->pfd.revents == 0)
+                    m_active.push_back(fd);
 
-            if (EVFILT_READ == m_events[i].filter) {
-                fd->revents |= IX_IO_IN;
-            } else if (EVFILT_WRITE == m_events[i].filter) {
-                fd->revents |= IX_IO_OUT;
+                if (EVFILT_READ == m_events[i].filter) {
+                    fd->pfd.revents |= IX_IO_IN;
+                } else if (EVFILT_WRITE == m_events[i].filter) {
+                    fd->pfd.revents |= IX_IO_OUT;
+                }
+
+                if (m_events[i].flags & EV_EOF) {
+                    fd->pfd.revents |= IX_IO_HUP;
+                }
             }
 
-            if (m_events[i].flags & EV_EOF) {
-                fd->revents |= IX_IO_HUP;
-            }
+            if (nchanges == 0 || nfds == 0 || !m_active.empty())
+                break;
+        }
 
-            ++ready;
+        if (onReady) {
+            for (size_t i = 0; i < m_active.size(); ++i) {
+                iPollFD* fd = m_active[i];
+                onReady(fd, decodeUserdata(fd->_private), context);
+            }
         }
 
         if (nfds >= (int)m_events.size()) {
             m_events.resize(m_events.size() + 4);
         }
 
-        return ready;
+        return static_cast<int>(m_active.size());
     }
 
 private:
@@ -547,12 +582,18 @@ private:
         m_changes.push_back(kev);
     }
 
-    void flushChanges() {
-        if (m_changes.empty()) return;
-        // nevents == 0: apply the changelist and return immediately without
-        // blocking or consuming any ready events.
-        kevent(m_kqfd, m_changes.data(), (int)m_changes.size(), IX_NULLPTR, 0, IX_NULLPTR);
+    int flushChanges() {
+        // Receipts keep a missing filter from aborting later changes, without
+        // consuming pending I/O events. Only synchronous removals need them.
+        if (m_events.size() < m_changes.size())
+            m_events.resize(m_changes.size());
+        for (struct kevent& change : m_changes)
+            change.flags |= EV_RECEIPT;
+        const int count = static_cast<int>(m_changes.size());
+        const struct timespec now = { 0, 0 };
+        const int ret = kevent(m_kqfd, m_changes.data(), count, m_events.data(), count, &now);
         m_changes.clear();
+        return ret < 0 ? -1 : 0;
     }
 
     int m_kqfd;
@@ -562,44 +603,50 @@ private:
 };
 #endif
 
-#if defined(IX_OS_LINUX)
-typedef iPollerEpoll iPollerImpl;
-#elif defined(IX_OS_MACOS) || defined(IX_OS_FREEBSD) || defined(IX_OS_DARWIN) || defined(IX_OS_BSD4)
-typedef iPollerKqueue iPollerImpl;
-#elif defined(IX_OS_WIN)
-typedef iPollerWin32 iPollerImpl;
-#else
-typedef iPollerPoll iPollerImpl;
-#endif
-
-iPoller::iPoller() : m_impl(new iPollerImpl()) {}
+iPoller::iPoller() : m_impl(new Backend()) {}
 
 iPoller::~iPoller() {
-    delete static_cast<iPollerImpl*>(m_impl);
+    delete m_impl;
 }
 
-int iPoller::addFd(iPollFD* fd) {
-    return static_cast<iPollerImpl*>(m_impl)->addFd(fd);
+int iPoller::addFd(iPollFD* fd, void* userdata) {
+    if (IX_NULLPTR != fd->_private)
+        return -1;   // already registered for an owner
+
+    fd->_private = encodeUserdata(userdata);
+    fd->pfd.revents = 0;
+    int ret = m_impl->addFd(fd);
+    if (ret < 0)
+        fd->_private = IX_NULLPTR;
+    return ret;
 }
 
-int iPoller::removeFd(iPollFD* fd) {
-    return static_cast<iPollerImpl*>(m_impl)->removeFd(fd);
+int iPoller::removeFd(iPollFD* fd, void* userdata) {
+    if (fd->_private != encodeUserdata(userdata))
+        return -1;
+
+    int ret = m_impl->removeFd(fd);
+    fd->_private = IX_NULLPTR;
+    return ret;
 }
 
-int iPoller::updateFd(iPollFD* fd) {
-    return static_cast<iPollerImpl*>(m_impl)->updateFd(fd);
+int iPoller::updateFd(iPollFD* fd, void* userdata) {
+    if (fd->_private != encodeUserdata(userdata))
+        return -1;
+
+    return m_impl->updateFd(fd);
 }
 
 int iPoller::disableFd(iPollFD* fd) {
-    return static_cast<iPollerImpl*>(m_impl)->disableFd(fd);
+    return m_impl->disableFd(fd);
 }
 
 int iPoller::enableFd(iPollFD* fd) {
-    return static_cast<iPollerImpl*>(m_impl)->enableFd(fd);
+    return m_impl->enableFd(fd);
 }
 
-int iPoller::wait(xint64 timeout) {
-    return static_cast<iPollerImpl*>(m_impl)->wait(timeout);
+int iPoller::wait(xint64 timeout, ReadyCallback onReady, void* context) {
+    return m_impl->wait(timeout, onReady, context);
 }
 
 } // namespace iShell

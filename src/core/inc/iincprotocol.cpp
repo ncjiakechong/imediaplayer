@@ -16,7 +16,11 @@
 #include <core/io/ilog.h>
 #include <core/inc/iincmessage.h>
 #include <core/inc/iincerror.h>
+#include <core/kernel/icoreapplication.h>
+#include <core/kernel/ideadlinetimer.h>
+#include <core/kernel/ievent.h>
 #include <core/kernel/imath.h>
+#include <core/thread/ithread.h>
 #include <core/utils/iarraydata.h>
 
 #include "inc/iincdevice.h"
@@ -29,21 +33,30 @@ const xint32 INC_MAX_SEND_QUEUE = 100;
 
 namespace iShell {
 
-// Owns the exporter: operations keep the pool alive, so their lease release
-// never races the protocol's destruction.
+// Operations keep the pool and exporter alive after protocol teardown. The
+// protocol handle is borrowed only while handing a control request to its owner.
 class iINCOperationPool : public iSharedData {
 public:
     iSharedDataPointer<iMemPool> m_memPool;
     iAtomicPointer<iMemExport> m_memExport;
     iFreeList<iINCOperation*> m_list;
-    explicit iINCOperationPool(xuint32 size) : m_list(size) {}
+    iAtomicPointer<iINCProtocol> m_protocol;
+    iAtomicCounter<int> m_protocolUsers;
+
+    explicit iINCOperationPool(xuint32 size, iINCProtocol* protocol)
+        : m_list(size)
+        , m_protocol(protocol)
+        , m_protocolUsers(0)
+    {}
+
     virtual ~iINCOperationPool() {
         delete m_memExport.load();
         iINCOperation* cachedOp = IX_NULLPTR;
-        while( (cachedOp = m_list.pop(IX_NULLPTR)) != IX_NULLPTR ) {
+        while ((cachedOp = m_list.pop(IX_NULLPTR)) != IX_NULLPTR) {
             ::operator delete(cachedOp);
         }
     }
+
     void doFree() IX_OVERRIDE { delete this; }
 };
 
@@ -52,7 +65,7 @@ iINCProtocol::iINCProtocol(iINCDevice* device, bool passthrough, iObject* parent
     , m_device(device)
     , m_isPassthrough(passthrough)
     , m_seqCounter(1)
-    , m_opPool(new iINCOperationPool(128))
+    , m_opPool(new iINCOperationPool(128, this))
     , m_partialSendOffset(0)
     , m_writeBlockedSince(0)
     , m_writeState(WRITE_OPEN)
@@ -73,26 +86,31 @@ iINCProtocol::iINCProtocol(iINCDevice* device, bool passthrough, iObject* parent
 
 iINCProtocol::~iINCProtocol()
 {
+    m_opPool->m_protocol.store(IX_NULLPTR);
+    while (m_opPool->m_protocolUsers.value() != 0)
+        iThread::yieldCurrentThread();
+
     for (DeleteGuard* guard = m_deleteGuard; guard; guard = guard->outer)
         guard->deleted = true;
 
     iObject::disconnect(m_device, IX_NULLPTR, this, IX_NULLPTR);
 
-    // Cancel all pending operations; a callback that sends again gets a failed operation, not one
-    // this loop would cancel in turn
+    // Cancel all pending operations, then drain any queued submissions so their
+    // operations fail immediately instead of staying RUNNING after teardown.
     m_writeState = WRITE_ABORTED;
+    while (!m_sendQueue.empty()) m_sendQueue.pop();
     while (!m_operations.empty()) {
         OperationsMap::iterator it = m_operations.begin();
         iINCOperation* op = it->second;
         m_operations.erase(it);
 
+        stopOperationTimer(op);
         releaseLease(op);
-        if (op && op->getState() == iINCOperation::STATE_RUNNING) {
-            op->cancel();
-        }
-
+        op->setState(iINCOperation::STATE_CANCELLED);
         op->deref();
     }
+    if (thread() == iThread::currentThread())
+        iCoreApplication::dispatchPostedEvents(this, iEvent::MetaCall);
 
     // Clean up shared memory resources
     delete m_memImport.load();
@@ -112,22 +130,111 @@ xuint32 iINCProtocol::nextSequence()
     return seq ? seq : m_seqCounter++;
 }
 
-void iINCProtocol::operationDeleter(iINCOperation* op, void* userData)
+void iINCProtocol::onOperationEvent(iINCOperation* op, iINCOperation::OwnerEvent event, xint64 timeout, void* ownerData)
 {
-    iINCOperationPool* pool = static_cast<iINCOperationPool*>(userData);
+    iINCOperationPool* pool = static_cast<iINCOperationPool*>(ownerData);
+    if (iINCOperation::EVENT_DELETE == event) {
+        iMemExport* memExport = pool->m_memExport;
+        if (op->m_blockID != 0 && memExport) {
+            memExport->processRelease(op->m_blockID);
+            op->m_blockID = 0;
+        }
 
-    iMemExport* memExport = pool->m_memExport;
-    if (op->m_blockID != 0 && memExport) {
-        memExport->processRelease(op->m_blockID);
-        op->m_blockID = 0;
+        op->~iINCOperation();
+
+        if (!pool->m_list.push(op))
+            ::operator delete(op);
+
+        pool->deref();
+        return;
     }
 
-    op->~iINCOperation();
+    if (!pool->m_protocol.load())
+        return;
 
-    if(!pool->m_list.push(op))
-        ::operator delete(op);
+    struct ProtocolUserGuard {
+        iINCOperationPool* pool;
+        explicit ProtocolUserGuard(iINCOperationPool* p) : pool(p) { ++pool->m_protocolUsers; }
+        ~ProtocolUserGuard() { --pool->m_protocolUsers; }
+    } guard(pool);
+    iINCProtocol* proto = pool->m_protocol.load();
+    if (!proto)
+        return;
 
-    pool->deref();
+    // Keep the command tied to this operation, not a possibly reused sequence.
+    const iSharedDataPointer<iINCOperation> operation(op);
+    if (event == iINCOperation::EVENT_CANCEL)
+        invokeMethod(proto, &iINCProtocol::cancelOperation, operation, QueuedConnection);
+    else
+        invokeMethod(proto, &iINCProtocol::setOperationTimeout, operation, timeout);
+}
+
+void iINCProtocol::cancelOperation(iSharedDataPointer<iINCOperation> op)
+{
+    if (op->getState() != iINCOperation::STATE_RUNNING)
+        return;
+
+    // Keep the operation in flight: a reply can still release its SHM lease.
+    stopOperationTimer(op.data());
+    op->setState(iINCOperation::STATE_CANCELLED);
+}
+
+void iINCProtocol::setOperationTimeout(iSharedDataPointer<iINCOperation> op, xint64 timeout)
+{
+    if (op->getState() != iINCOperation::STATE_RUNNING)
+        return;
+    if (op->m_timerId && op->m_timeout == timeout)
+        return;
+
+    // An owner-thread call can arrive before sendMessageImpl(). In that case
+    // record the interval now and let admission arm it.
+    op->m_timeout = timeout;
+    const OperationsMap::iterator it = m_operations.find(op->sequenceNumber());
+    if (it == m_operations.end() || it->second != op.data())
+        return;
+
+    stopOperationTimer(op.data());
+    armOperationTimer(op.data());
+}
+
+void iINCProtocol::stopOperationTimer(iINCOperation* op)
+{
+    if (0 == op->m_timerId)
+        return;
+
+    const int id = op->m_timerId;
+    op->m_timerId = 0;
+    killTimer(id);
+}
+
+void iINCProtocol::armOperationTimer(iINCOperation* op)
+{
+    IX_ASSERT(op->m_timerId == 0);
+    if (op->getState() != iINCOperation::STATE_RUNNING || op->m_timeout <= 0)
+        return;
+
+    op->m_timerId = startPreciseTimer(op->m_timeout * 1000LL * 1000LL, static_cast<xintptr>(op->sequenceNumber()), CoarseTimer);
+}
+
+bool iINCProtocol::event(iEvent* e)
+{
+    if (e->type() != iEvent::Timer)
+        return iObject::event(e);
+
+    iTimerEvent* te = static_cast<iTimerEvent*>(e);
+    const xuint32 seqNum = static_cast<xuint32>(te->userData());
+    OperationsMap::iterator it = m_operations.find(seqNum);
+    if (it == m_operations.end() || it->second->m_timerId != te->timerId())
+        return iObject::event(e);
+
+    iINCOperation* op = it->second;
+    stopOperationTimer(op);
+    if (op->getState() != iINCOperation::STATE_RUNNING)
+        return true;
+
+    m_metrics.onOperationTimeout();
+    op->setState(iINCOperation::STATE_TIMEOUT);
+    return true;
 }
 
 void iINCProtocol::releaseLease(iINCOperation* op)
@@ -159,11 +266,11 @@ iSharedDataPointer<iINCOperation> iINCProtocol::sendMessageWithBlock(const iINCM
         m_opPool->ref();
 
         if (IX_NULLPTR == tmpOp) {
-            op = new iINCOperation(msg.sequenceNumber(), IX_NULLPTR, operationDeleter, m_opPool.data());
+            op = new iINCOperation(msg.sequenceNumber(), &iINCProtocol::onOperationEvent, m_opPool.data());
             break;
         }
 
-        op = new (tmpOp) iINCOperation(msg.sequenceNumber(), IX_NULLPTR, operationDeleter, m_opPool.data());
+        op = new (tmpOp) iINCOperation(msg.sequenceNumber(), &iINCProtocol::onOperationEvent, m_opPool.data());
     } while(false);
 
     if (op) {
@@ -190,11 +297,6 @@ iSharedDataPointer<iINCOperation> iINCProtocol::sendMessageWithBlock(const iINCM
 
 void iINCProtocol::sendMessageImpl(iINCMessage msg, iSharedDataPointer<iINCOperation> op, bool filtered)
 {
-    if (op && op->m_blockID && op->getState() != iINCOperation::STATE_RUNNING) {
-        releaseLease(op.data());
-        return;
-    }
-
     // The channel and operation tables belong to this thread, so a message is checked against them
     // only here; a request repeating a sequence in flight would leave the operation waiting for it unanswered
     xint32 refusal = INC_OK;
@@ -235,6 +337,7 @@ void iINCProtocol::sendMessageImpl(iINCMessage msg, iSharedDataPointer<iINCOpera
         op->ref(true);
         m_operations[msg.sequenceNumber()] = op.data();
         m_metrics.onOperationCreated();
+        armOperationTimer(op.data());
     }
 
     m_sendQueue.push(msg);
@@ -338,6 +441,7 @@ void iINCProtocol::releaseOperation(iINCOperation* op)
     if (it == m_operations.end() || it->second != op) return;
 
     m_operations.erase(it);
+    stopOperationTimer(op);
     op->deref();
 }
 
@@ -431,6 +535,7 @@ void iINCProtocol::onMessageReceived(const iINCMessage& msg)
             m_operations.erase(it);
 
             // Complete the operation
+            stopOperationTimer(op);
             releaseLease(op);
             m_metrics.onOperationCompleted();
             DeleteGuard guard(this);
@@ -484,6 +589,7 @@ void iINCProtocol::cancelAllOperations(int errorCode)
         iINCOperation* op = it->second;
         m_operations.erase(it);
 
+        stopOperationTimer(op);
         releaseLease(op);
         op->setResult(errorCode, iByteArray());
         op->deref();
@@ -535,6 +641,7 @@ void iINCProtocol::onReadyWrite()
             if (operation != m_operations.end()) {
                 iINCOperation* failed = operation->second;
                 m_operations.erase(operation);
+                stopOperationTimer(failed);
                 releaseLease(failed);
                 DeleteGuard guard(this);
                 failed->setResult(INC_ERROR_WRITE_FAILED, iByteArray());

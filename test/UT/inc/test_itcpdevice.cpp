@@ -11,6 +11,7 @@
 #include <core/kernel/iobject.h>
 #include <core/kernel/icoreapplication.h>
 #include <core/kernel/ieventdispatcher.h>
+#include <core/kernel/ievent.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -223,6 +224,31 @@ TEST(StreamTransportRegression, NestedLoopInCallbackKeepsReceiving)
         pair.dispatch(2);
         ASSERT_EQ(2u, pair.observer.sequences.size());
         EXPECT_EQ(102u, pair.observer.sequences.back());
+    }
+}
+
+// Every delivery posts the next event, so the posted-event queue never runs empty.
+class PostedEventFlood : public iObject {
+public:
+    bool event(iEvent* e) override {
+        if (e->type() != iEvent::User) return iObject::event(e);
+        iCoreApplication::postEvent(this, new iEvent(iEvent::User));
+        return true;
+    }
+};
+
+TEST(StreamTransportRegression, ReceivesWhilePostedEventsKeepComing)
+{
+    for (int tcp = 0; tcp < 2; ++tcp) {
+        SCOPED_TRACE(tcp);
+        LocalStreamPair pair;
+        ASSERT_TRUE(pair.open(tcp != 0));
+        PostedEventFlood flood;
+        iCoreApplication::postEvent(&flood, new iEvent(iEvent::User));
+        const iINCMessageHeader header = iINCMessage(INC_MSG_PING, 0, 101).header();
+        ASSERT_EQ(ssize_t(sizeof(header)), ::send(pair.peer, &header, sizeof(header), 0));
+        pair.dispatch(1);
+        EXPECT_EQ(1u, pair.observer.sequences.size());
     }
 }
 

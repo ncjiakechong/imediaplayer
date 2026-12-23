@@ -52,7 +52,8 @@ protected:
 
     unsigned short m_posted : 1;
     unsigned short m_accept : 1;
-    unsigned short m_reserved : 14;
+    unsigned short m_internal : 1;
+    unsigned short m_reserved : 13;
 
     int      m_priority;
     iObject* m_receiver;
@@ -94,6 +95,7 @@ public:
     virtual ~iDeferredDeleteEvent();
     int loopLevel() const { return ll; }
     int scopeLevel() const { return sl; }
+    void reset() { ll = sl = 0; }
 private:
     int ll;
     int sl;

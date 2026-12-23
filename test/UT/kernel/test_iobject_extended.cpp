@@ -9,13 +9,18 @@
 #include <core/kernel/ievent.h>
 #include <core/kernel/ivariant.h>
 #include <core/kernel/icoreapplication.h>
+#include <core/kernel/ieventdispatcher.h>
 #include <core/thread/ithread.h>
+#include <core/thread/isemaphore.h>
+#include "thread/ithread_p.h"
+#include "thread/ieventdispatcher_generic.h"
 #include <core/utils/istring.h>
 #include <core/utils/isharedptr.h>
 #include <atomic>
 #include <thread>
 #include <chrono>
 #include <memory>
+#include <stdexcept>
 
 using namespace iShell;
 
@@ -2396,6 +2401,769 @@ TEST_F(ObjectExtendedTest, BlockSignalsDuringEmit) {
     EXPECT_EQ(receiver.callCount, 1);  // Should not be called
 }
 
+TEST_F(ObjectExtendedTest, MigrationPublishesTheWholeTreeInOneOrderedBatch) {
+    class Node : public iObject {
+    public:
+        Node(std::vector<int>& seen, iObject* parent = nullptr) : iObject(parent), seen(seen) {}
+        bool event(iEvent* event) override {
+            if (event->type() >= iEvent::User) {
+                seen.push_back(event->type() - iEvent::User);
+                return true;
+            }
+            return iObject::event(event);
+        }
+        std::vector<int>& seen;
+    };
+    std::vector<int> seen;
+    Node root(seen);
+    Node* child = new Node(seen, &root);
+    iThread* here = iThread::currentThread();
+    for (int i = 0; i < 6; ++i) {
+        iCoreApplication::postEvent(i % 2 ? child : &root, new iEvent(iEvent::User + i));
+        if (i == 2)
+            iCoreApplication::dispatchPostedEvents(nullptr, iEvent::User + 99);
+    }
+    ASSERT_TRUE(root.moveToThread(nullptr));
+    ASSERT_TRUE(root.moveToThread(here));
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_EQ((std::vector<int>{0, 1, 2, 3, 4, 5}), seen);
+}
+
+TEST(ObjectMigrationRegression, ActiveDestinationCanFlushAsSoonAsItObservesAffinity) {
+    struct Root : iObject {
+        int deliveries = 0;
+        int directCalls = 0;
+        void inspect() {
+            EXPECT_EQ(iThread::currentThread(), children().back()->thread());
+            ++directCalls;
+        }
+        bool event(iEvent* e) override {
+            if (e->type() != iEvent::User)
+                return iObject::event(e);
+            ++deliveries;
+            return true;
+        }
+    } root;
+    for (int i = 0; i < 128; ++i)
+        new iObject(&root);
+
+    struct Destination : iThread {
+        Root* root;
+        iThread* origin;
+        iSemaphore ready, returned;
+        std::atomic<bool> stop{false};
+        void run() override {
+            int round = 0;
+            ready.release();
+            while (!stop.load()) {
+                if (root->thread() != this) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                // No signal from the mover: the observed affinity alone
+                // must imply the entire tree and its history are visible.
+                iCoreApplication::dispatchPostedEvents(root);
+                EXPECT_EQ(++round, root->deliveries);
+                EXPECT_TRUE(iObject::invokeMethod(root, &Root::inspect, AutoConnection));
+                EXPECT_EQ(round, root->directCalls);
+                if (!root->moveToThread(origin))
+                    break;
+                returned.release();
+            }
+        }
+    } target;
+    target.root = &root;
+    target.origin = iThread::currentThread();
+    target.start();
+    EXPECT_TRUE(target.ready.tryAcquire(1, 3000));
+    for (int round = 0; round < 100; ++round) {
+        iCoreApplication::postEvent(&root, new iEvent(iEvent::User));
+        if (!root.moveToThread(&target) || !target.returned.tryAcquire(1, 3000))
+            break;
+    }
+    target.stop = true;
+    ASSERT_TRUE(target.wait(5000));
+    EXPECT_EQ(100, root.deliveries);
+    EXPECT_EQ(100, root.directCalls);
+    EXPECT_TRUE(root.moveToThread(iThread::currentThread()));
+}
+
+TEST(ObjectMigrationRegression, ForeignChildRejectedBeforeThreadChange) {
+    struct Tracked : iObject {
+        int changes = 0;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::ThreadChange)
+                ++changes;
+            return iObject::event(e);
+        }
+    };
+    struct ChildThread : iThread {
+        explicit ChildThread(iObject* parent) : iThread(parent) {}
+        int changes = 0;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::ThreadChange)
+                ++changes;
+            return iThread::event(e);
+        }
+    };
+
+    iThread target;
+    Tracked parent;
+    ChildThread child(&parent);
+    EXPECT_FALSE(parent.moveToThread(&target));
+    EXPECT_EQ(0, parent.changes);
+    EXPECT_EQ(0, child.changes);
+    EXPECT_EQ(iThread::currentThread(), parent.thread());
+}
+
+TEST(ObjectMigrationRegression, ArgumentCopyExceptionDoesNotLeakInFlightPin) {
+    struct CopyState {
+        int constructed = 0;
+        int destroyed = 0;
+        bool fail = false;
+    } state;
+    struct ThrowingArg {
+        CopyState& state;
+        explicit ThrowingArg(CopyState& state) : state(state) { ++state.constructed; }
+        ThrowingArg(const ThrowingArg& other) : state(other.state) {
+            if (state.fail)
+                throw std::runtime_error("copy failed");
+            ++state.constructed;
+        }
+        ~ThrowingArg() { ++state.destroyed; }
+    };
+    struct Emitter : iObject {
+        typedef Emitter IX_ThisType;
+        void fire(ThrowingArg arg) ISIGNAL(fire, arg)
+    };
+
+    iThread stopped;
+    Emitter sender;
+    iObject* receiver = new iObject;
+    ASSERT_TRUE(receiver->moveToThread(&stopped));
+    // Arm the failure after the signal tuple is built, independent of copy elision.
+    ASSERT_TRUE(iObject::connect(&sender, &Emitter::fire, &sender, [&] { state.fail = true; }, DirectConnection));
+    ASSERT_TRUE(iObject::connect(&sender, &Emitter::fire, receiver, [](ThrowingArg) {}, QueuedConnection));
+
+    EXPECT_THROW(sender.fire(ThrowingArg(state)), std::runtime_error);
+    EXPECT_EQ(state.constructed, state.destroyed);
+    // Must complete immediately without spinning on a leaked m_inFlight pin.
+    delete receiver;
+}
+
+TEST(ObjectMigrationRegression, ThreadChangeNestedDispatchDoesNotLeaveTimerOnOldThread) {
+    struct Timed : iObject {
+        iSemaphore firedOnTarget;
+        std::atomic<int> wrongThreadFires{0};
+        std::atomic<int> rightThreadFires{0};
+        bool nestedDispatch = true;
+
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::Timer) {
+                if (thread() != iThread::currentThread())
+                    ++wrongThreadFires;
+                else if (++rightThreadFires == 1)
+                    firedOnTarget.release();
+                return true;
+            }
+            const bool handled = iObject::event(e);
+            if (e->type() == iEvent::ThreadChange && nestedDispatch) {
+                nestedDispatch = false;
+                iCoreApplication::dispatchPostedEvents(this, iEvent::MetaCall);
+            }
+            return handled;
+        }
+    };
+
+    iEventDispatcher_generic* sourceDispatcher = static_cast<iEventDispatcher_generic*>(iEventDispatcher::instance());
+    ASSERT_NE(nullptr, sourceDispatcher);
+
+    iThread target;
+    target.start();
+
+    Timed* obj = new Timed;
+    const int id = obj->startTimer(5);
+    ASSERT_GT(id, 0);
+
+    ASSERT_TRUE(obj->moveToThread(&target));
+    EXPECT_EQ(0u, sourceDispatcher->registeredTimers(obj).size());
+
+    sourceDispatcher->processEvents(iEventLoop::AllEvents);
+    EXPECT_EQ(0, obj->wrongThreadFires.load());
+    EXPECT_TRUE(obj->firedOnTarget.tryAcquire(1, 3000));
+    EXPECT_GE(obj->rightThreadFires.load(), 1);
+
+    obj->deleteLater();
+    target.exit();
+    ASSERT_TRUE(target.wait(3000));
+}
+
+TEST(ObjectMigrationRegression, BlockingQueuedConnectionFromTargetFailsInsteadOfDeadlocking) {
+    struct Sink : iObject {
+        std::atomic<int> hits{0};
+        int threadChanges = 0;
+        void hit() { ++hits; }
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::ThreadChange)
+                ++threadChanges;
+            return iObject::event(e);
+        }
+    } obj;
+
+    struct Caller : iThread {
+        Sink* sink = nullptr;
+        iSemaphore returned;
+        std::atomic<bool> invoked{false};
+        void call() {
+            invoked.store(iObject::invokeMethod(sink, &Sink::hit, BlockingQueuedConnection));
+            returned.release();
+            exit();
+        }
+    } caller;
+    caller.sink = &obj;
+
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    iThreadData* home = iThreadData::current();
+    ASSERT_TRUE(home->postEventList.empty());
+
+    caller.start();
+    ASSERT_TRUE(iObject::invokeMethod(&caller, &Caller::call, QueuedConnection));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (home->postEventList.intakeEmpty() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_FALSE(home->postEventList.intakeEmpty());
+
+    // The move succeeds; the caller's pending call fails like a same-thread one.
+    ASSERT_TRUE(obj.moveToThread(&caller));
+    EXPECT_EQ(1, obj.threadChanges);
+    EXPECT_TRUE(caller.returned.tryAcquire(1, 3000));
+    EXPECT_FALSE(caller.invoked.load());
+    ASSERT_TRUE(caller.wait(3000));
+    EXPECT_EQ(0, obj.hits.load());
+
+    ASSERT_TRUE(obj.moveToThread(iThread::currentThread()));
+    iCoreApplication::dispatchPostedEvents(&obj);
+    EXPECT_EQ(0, obj.hits.load());
+}
+
+TEST(ObjectMigrationRegression, SameThreadBlockingQueuedConnectionReturnsFalseWithoutDeadlocking) {
+    struct Sink : iObject {
+        int hits = 0;
+        void hit() { ++hits; }
+    } obj;
+
+    EXPECT_FALSE(iObject::invokeMethod(&obj, &Sink::hit, BlockingQueuedConnection));
+    EXPECT_EQ(0, obj.hits);
+}
+
+TEST(ObjectMigrationRegression, MigrationLeavesUnrelatedBacklogFifoAndPriorityIntact) {
+    struct Recorder : iObject {
+        std::vector<int> seen;
+        bool event(iEvent* e) override {
+            if (e->type() >= iEvent::User) {
+                seen.push_back(e->type() - iEvent::User);
+                return true;
+            }
+            return iObject::event(e);
+        }
+    } other, migrating;
+
+    iThread target;
+    iCoreApplication::dispatchPostedEvents(nullptr);
+
+    // Interleave mixed-priority backlog for `other` with events for `migrating` in m_intake.
+    iCoreApplication::postEvent(&other, new iEvent(iEvent::User + 1), NormalEventPriority);
+    iCoreApplication::postEvent(&migrating, new iEvent(iEvent::User + 100), NormalEventPriority);
+    iCoreApplication::postEvent(&other, new iEvent(iEvent::User + 2), HighEventPriority);
+    iCoreApplication::postEvent(&other, new iEvent(iEvent::User + 3), LowEventPriority);
+    iCoreApplication::postEvent(&other, new iEvent(iEvent::User + 4), NormalEventPriority);
+
+    // Migrating drains the intake into the sorted queue and takes only its own events.
+    ASSERT_TRUE(migrating.moveToThread(&target));
+
+    // Post more events to `other` after migration (they land in the intake).
+    iCoreApplication::postEvent(&other, new iEvent(iEvent::User + 5), HighEventPriority);
+    iCoreApplication::postEvent(&other, new iEvent(iEvent::User + 6), NormalEventPriority);
+    iCoreApplication::postEvent(&other, new iEvent(iEvent::User + 7), LowEventPriority);
+
+    iCoreApplication::dispatchPostedEvents(&other);
+    EXPECT_EQ((std::vector<int>{2, 5, 1, 4, 6, 3, 7}), other.seen);
+
+    ASSERT_TRUE(migrating.moveToThread(iThread::currentThread()));
+    iCoreApplication::dispatchPostedEvents(&migrating);
+    EXPECT_EQ((std::vector<int>{100}), migrating.seen);
+}
+
+TEST(ObjectMigrationRegression, ThreadQueryDuringDestroyedReturnsOwnerThread) {
+    iObject* target = new iObject;
+    iObject observer;
+    iThread* owner = iThread::currentThread();
+    iThread* observedFromOtherThread = nullptr;
+
+    ASSERT_TRUE(iObject::connect(target, &iObject::destroyed, &observer, [&](iObject* closing) {
+        std::thread reader([&] {
+            observedFromOtherThread = closing->thread();
+        });
+        reader.join();
+    }, DirectConnection));
+
+    delete target;
+    EXPECT_EQ(owner, observedFromOtherThread);
+}
+
+TEST(ObjectMigrationRegression, MovedTimerDestroyedBeforeDeliveryReleasesTimerIdCleanly) {
+    iObject* obj = new iObject;
+    const int id = obj->startTimer(60000);
+    ASSERT_GT(id, 0);
+    ASSERT_TRUE(obj->moveToThread(nullptr));
+    EXPECT_EQ(0u, static_cast<iEventDispatcher_generic*>(iEventDispatcher::instance())->registeredTimers(obj).size());
+    // Destroy directly while the restore event is queued on the detached thread data.
+    delete obj;
+}
+
+TEST(ObjectMigrationRegression, SubclassSwallowingMetaCallStillMigratesTimers) {
+    struct SwallowingObject : iObject {
+        iThread* expected = nullptr;
+        iSemaphore fired;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::MetaCall)
+                return true; // Swallow MetaCall without calling iObject::event()
+            if (e->type() == iEvent::Timer) {
+                if (iThread::currentThread() == expected)
+                    fired.release();
+                return true;
+            }
+            return iObject::event(e);
+        }
+    };
+
+    iThread target;
+    target.start();
+
+    SwallowingObject* obj = new SwallowingObject;
+    obj->expected = &target;
+    const int id = obj->startTimer(10);
+    ASSERT_GT(id, 0);
+
+    ASSERT_TRUE(obj->moveToThread(&target));
+    EXPECT_TRUE(obj->fired.tryAcquire(1, 3000));
+
+    obj->deleteLater();
+    target.exit();
+    ASSERT_TRUE(target.wait(3000));
+}
+
+TEST(ObjectMigrationRegression, NestedMoveToThreadDuringDispatchDoesNotStrandPendingBacklog) {
+    struct Bystander : iObject {
+        int hits = 0;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::User + 11) {
+                ++hits;
+                return true;
+            }
+            return iObject::event(e);
+        }
+    } bystander;
+
+    struct Trigger : iObject {
+        iObject* migrating = nullptr;
+        iObject* bystander = nullptr;
+        iThread* target = nullptr;
+        bool moved = false;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::User + 10) {
+                // Post to bystander and migrating (both land in the intake).
+                // Migrating inside dispatch drains bystander's event past
+                // the outer frame's protected prefix.
+                iCoreApplication::postEvent(bystander, new iEvent(iEvent::User + 11));
+                iCoreApplication::postEvent(migrating, new iEvent(iEvent::User + 12));
+                moved = migrating->moveToThread(target);
+                return true;
+            }
+            return iObject::event(e);
+        }
+    } trigger;
+
+    iObject migrating;
+    iThread target;
+    trigger.migrating = &migrating;
+    trigger.bystander = &bystander;
+    trigger.target = &target;
+
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    iThreadData* home = iThreadData::current();
+    ASSERT_TRUE(home->postEventList.empty());
+
+    iCoreApplication::postEvent(&trigger, new iEvent(iEvent::User + 10));
+    iCoreApplication::dispatchPostedEvents(nullptr);
+
+    ASSERT_TRUE(trigger.moved);
+    EXPECT_EQ(0, bystander.hits);
+    // The queue still holds bystander's event: dispatcher must NOT sleep.
+    EXPECT_FALSE(home->canWaitLocked());
+    EXPECT_FALSE(home->postEventList.empty());
+
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_EQ(1, bystander.hits);
+    EXPECT_TRUE(home->canWaitLocked());
+
+    ASSERT_TRUE(migrating.moveToThread(iThread::currentThread()));
+}
+
+TEST(ObjectMigrationRegression, StoppedAdoptionReclaimsOrphanedTimersAndPreservesInTransitTimers) {
+    // 1. Timers whose source thread exited and destroyed its dispatcher:
+    //    killTimer() before restoration reclaims an unregistered ID immediately;
+    //    dispatching restores the remaining timer on the adopting thread, and
+    //    destruction unregisters and reclaims its ID.
+    struct SourceWorker : iThread {
+        iObject* obj = nullptr;
+        int timerId1 = 0;
+        int timerId2 = 0;
+        void run() override {
+            obj = new iObject;
+            timerId1 = obj->startTimer(60000);
+            timerId2 = obj->startTimer(60000);
+        }
+    } source;
+
+    source.start();
+    ASSERT_TRUE(source.wait(3000));
+    ASSERT_NE(nullptr, source.obj);
+    ASSERT_GT(source.timerId1, 0);
+    ASSERT_GT(source.timerId2, 0);
+
+    // A dead dispatcher must not recycle IDs its surviving objects still own.
+    iObject probe;
+    const int fresh = probe.startTimer(60000);
+    EXPECT_NE(source.timerId1, fresh);
+    EXPECT_NE(source.timerId2, fresh);
+    probe.killTimer(fresh);
+
+    iEventDispatcher_generic* dispatcher = static_cast<iEventDispatcher_generic*>(iEventDispatcher::instance());
+    ASSERT_NE(nullptr, dispatcher);
+    ASSERT_TRUE(source.obj->moveToThread(iThread::currentThread()));
+    EXPECT_EQ(iThread::currentThread(), source.obj->thread());
+    EXPECT_EQ(0u, dispatcher->registeredTimers(source.obj).size());
+
+    // Kill timerId1 before the restore event runs; its ID must be reclaimed directly.
+    source.obj->killTimer(source.timerId1);
+    const int reused1 = probe.startTimer(60000);
+    EXPECT_EQ(source.timerId1, reused1);
+    probe.killTimer(reused1);
+
+    // Dispatching restores timerId2 (and only timerId2) onto the adopting thread.
+    iCoreApplication::dispatchPostedEvents(source.obj);
+    const std::list<iTimerInfoList::TimerInfo> restored = dispatcher->registeredTimers(source.obj);
+    ASSERT_EQ(1u, restored.size());
+    EXPECT_EQ(source.timerId2, restored.front().id);
+
+    delete source.obj;
+    const int reused2 = probe.startTimer(60000);
+    EXPECT_EQ(source.timerId2, reused2);
+    probe.killTimer(reused2);
+
+    // 2. Timer already in transit (moved to nullptr, then adopted by a running worker):
+    //    adoption queues a restore so the timer fires on the worker.
+    struct InTransitTimer : iObject {
+        iThread* expected = nullptr;
+        iSemaphore fired;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::Timer) {
+                if (iThread::currentThread() == expected)
+                    fired.release();
+                return true;
+            }
+            return iObject::event(e);
+        }
+    };
+
+    struct AdopterWorker : iThread {
+        InTransitTimer* obj = nullptr;
+        std::atomic<bool> adopted{false};
+        void run() override {
+            adopted.store(obj->moveToThread(this));
+            exec();
+        }
+    } adopter;
+
+    InTransitTimer* transit = new InTransitTimer;
+    transit->expected = &adopter;
+    const int tid = transit->startTimer(10);
+    ASSERT_GT(tid, 0);
+    ASSERT_TRUE(transit->moveToThread(nullptr));
+
+    adopter.obj = transit;
+    adopter.start();
+    EXPECT_TRUE(transit->fired.tryAcquire(1, 3000));
+    EXPECT_TRUE(adopter.adopted.load());
+
+    transit->deleteLater();
+    adopter.exit();
+    ASSERT_TRUE(adopter.wait(3000));
+}
+
+TEST(ObjectMigrationRegression, ConcurrentMigrationsThroughSameQueueKeepTheirOwnEvents) {
+    struct Probe : iObject {
+        std::atomic<int> hits{0};
+        std::atomic<iThread*> where{nullptr};
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::User + 20) {
+                where.store(iThread::currentThread());
+                ++hits;
+                return true;
+            }
+            return iObject::event(e);
+        }
+    };
+
+    // A large tree keeps the incoming move frozen after it publishes its batch.
+    struct Incoming : iThread {
+        iThread* home = nullptr;
+        Probe* root = nullptr;
+        std::atomic<bool> moved{false};
+        void run() override {
+            root = new Probe;
+            for (int i = 0; i < 16000; ++i)
+                new iObject(root);
+            iCoreApplication::postEvent(root, new iEvent(iEvent::User + 20));
+            moved.store(root->moveToThread(home));
+        }
+    };
+
+    iThread* home = iThread::currentThread();
+    iThreadData* homeData = iThreadData::current();
+    for (int round = 0; round < 3; ++round) {
+        iCoreApplication::dispatchPostedEvents(nullptr);
+        ASSERT_TRUE(homeData->postEventList.empty());
+
+        Incoming incoming;
+        incoming.home = home;
+        iThread elsewhere;
+        Probe outgoing;
+
+        incoming.start();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (homeData->postEventList.intakeEmpty() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+
+        // Move out of the same queue while the incoming tree may still be frozen.
+        iCoreApplication::postEvent(&outgoing, new iEvent(iEvent::User + 20));
+        ASSERT_TRUE(outgoing.moveToThread(&elsewhere));
+        ASSERT_TRUE(incoming.wait(5000));
+        ASSERT_TRUE(incoming.moved.load());
+
+        iCoreApplication::dispatchPostedEvents(nullptr);
+        EXPECT_EQ(1, incoming.root->hits.load());
+        EXPECT_EQ(home, incoming.root->where.load());
+        EXPECT_EQ(0, outgoing.hits.load());
+
+        ASSERT_TRUE(outgoing.moveToThread(home));
+        iCoreApplication::dispatchPostedEvents(&outgoing);
+        EXPECT_EQ(1, outgoing.hits.load());
+        delete incoming.root;
+    }
+}
+
+TEST(ObjectMigrationRegression, DestroyingObjectsOfStoppedOrDetachedThreadsReleasesTimerIds) {
+    struct Worker : iThread {
+        iObject* obj = nullptr;
+        int timerId = 0;
+        void run() override {
+            obj = new iObject;
+            timerId = obj->startTimer(60000);
+        }
+    };
+
+    iObject probe;
+
+    // Stopped owner, destroyed from another thread.
+    {
+        Worker worker;
+        worker.start();
+        ASSERT_TRUE(worker.wait(3000));
+        ASSERT_GT(worker.timerId, 0);
+        delete worker.obj;
+        const int reused = probe.startTimer(60000);
+        EXPECT_EQ(worker.timerId, reused);
+        probe.killTimer(reused);
+    }
+
+    // Adopted, then detached to no thread before destruction.
+    {
+        Worker worker;
+        worker.start();
+        ASSERT_TRUE(worker.wait(3000));
+        ASSERT_GT(worker.timerId, 0);
+        ASSERT_TRUE(worker.obj->moveToThread(iThread::currentThread()));
+        ASSERT_TRUE(worker.obj->moveToThread(nullptr));
+        delete worker.obj;
+        const int reused = probe.startTimer(60000);
+        EXPECT_EQ(worker.timerId, reused);
+        probe.killTimer(reused);
+    }
+}
+
+TEST(ObjectMigrationRegression, TimerRestartedBetweenMovesIsRestoredWithCurrentParameters) {
+    iEventDispatcher_generic* dispatcher = static_cast<iEventDispatcher_generic*>(iEventDispatcher::instance());
+    ASSERT_NE(nullptr, dispatcher);
+    iObject obj;
+
+    const int first = obj.startTimer(60000, 11);
+    ASSERT_GT(first, 0);
+    ASSERT_TRUE(obj.moveToThread(nullptr));
+    ASSERT_TRUE(obj.moveToThread(iThread::currentThread()));
+
+    // Restart before the first restore event runs; the id is reused at once.
+    obj.killTimer(first);
+    const int second = obj.startTimer(1000, 22);
+    ASSERT_GT(second, 0);
+    ASSERT_TRUE(obj.moveToThread(nullptr));
+    ASSERT_TRUE(obj.moveToThread(iThread::currentThread()));
+    EXPECT_EQ(0u, dispatcher->registeredTimers(&obj).size());
+
+    iCoreApplication::dispatchPostedEvents(&obj);
+    const std::list<iTimerInfoList::TimerInfo> timers = dispatcher->registeredTimers(&obj);
+    ASSERT_EQ(1u, timers.size());
+    EXPECT_EQ(second, timers.front().id);
+    EXPECT_EQ(22, timers.front().userdata);
+    EXPECT_EQ(1000LL * 1000 * 1000, timers.front().interval);
+    obj.killTimer(second);
+}
+
+TEST(ObjectMigrationRegression, UnrelatedTreeEditsDoNotExhaustThreadChangeRounds) {
+    struct Node : iObject {
+        Node(iObject* parent, std::vector<int>& order, int id)
+            : iObject(parent), order(order), id(id) {}
+        std::vector<int>& order;
+        int id;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::ThreadChange) {
+                order.push_back(id);
+                iObject unrelated;
+                iObject child(&unrelated);
+            }
+            return iObject::event(e);
+        }
+    };
+    std::vector<int> order;
+    Node root(nullptr, order, 0);
+    Node* branch = new Node(&root, order, 1);
+    new Node(branch, order, 2);
+    for (int i = 3; i < 12; ++i)
+        new Node(&root, order, i);
+
+    ASSERT_TRUE(root.moveToThread(nullptr));
+    EXPECT_EQ((std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}), order);
+    ASSERT_TRUE(root.moveToThread(iThread::currentThread()));
+}
+
+TEST(ObjectMigrationRegression, TimerRestoresKeepBreadthFirstOrderAndDoNotSwallowPublicNone) {
+    struct Node : iObject {
+        Node(iObject* parent, std::vector<int>& seen) : iObject(parent), seen(seen) {}
+        std::vector<int>& seen;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::None) {
+                EXPECT_TRUE(static_cast<iEventDispatcher_generic*>(iEventDispatcher::instance())->registeredTimers(this).empty());
+                seen.push_back(0);
+                return true;
+            }
+            if (e->type() == iEvent::Timer) {
+                auto* timer = static_cast<iTimerEvent*>(e);
+                killTimer(timer->timerId());
+                seen.push_back(static_cast<int>(timer->userData()));
+                return true;
+            }
+            return iObject::event(e);
+        }
+    };
+    std::vector<int> seen;
+    Node root(nullptr, seen), branch(&root, seen), leaf(&branch, seen), sibling(&root, seen);
+    ASSERT_GT(branch.startTimer(0, 1), 0);
+    ASSERT_GT(sibling.startTimer(0, 2), 0);
+    ASSERT_GT(leaf.startTimer(0, 3), 0);
+    // The user's event must run before this node's internal timer restore.
+    iCoreApplication::postEvent(&sibling, new iEvent(iEvent::None));
+    ASSERT_TRUE(root.moveToThread(nullptr));
+    ASSERT_TRUE(root.moveToThread(iThread::currentThread()));
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    EXPECT_EQ((std::vector<int>{0}), seen);
+    iEventDispatcher::instance()->processEvents(iEventLoop::AllEvents);
+    EXPECT_EQ((std::vector<int>{0, 1, 2, 3}), seen);
+}
+
+TEST(ObjectMigrationRegression, RepeatedMigrationsWithoutDispatchDoNotAccumulateRestoreEvents) {
+    iEventDispatcher_generic* dispatcher = static_cast<iEventDispatcher_generic*>(iEventDispatcher::instance());
+    ASSERT_NE(nullptr, dispatcher);
+    iThread* home = iThread::currentThread();
+    iThreadData* homeData = iThreadData::current();
+    iCoreApplication::dispatchPostedEvents(nullptr);
+    ASSERT_TRUE(homeData->postEventList.empty());
+
+    iThread stoppedWorker;
+    iObject obj;
+    const int id = obj.startTimer(60000, 77);
+    ASSERT_GT(id, 0);
+
+    // Moving to nullptr should not leave any restore event queued on home or accumulate.
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(obj.moveToThread(nullptr));
+        ASSERT_TRUE(obj.moveToThread(home));
+    }
+
+    // Repeated round-trips across a non-running thread must supersede prior restore events.
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(obj.moveToThread(&stoppedWorker));
+        ASSERT_TRUE(obj.moveToThread(home));
+    }
+
+    // Drain home's intake by flushing an unrelated dummy object; only 1 restore event should remain.
+    iObject dummy;
+    iCoreApplication::postEvent(&dummy, new iEvent(iEvent::User));
+    iCoreApplication::dispatchPostedEvents(&dummy);
+    EXPECT_EQ(1, homeData->postEventList.size());
+
+    iCoreApplication::dispatchPostedEvents(&obj);
+    const std::list<iTimerInfoList::TimerInfo> timers = dispatcher->registeredTimers(&obj);
+    ASSERT_EQ(1u, timers.size());
+    EXPECT_EQ(id, timers.front().id);
+    EXPECT_EQ(77, timers.front().userdata);
+    obj.killTimer(id);
+}
+
+TEST_F(ObjectExtendedTest, PostDuringThreadChangePrecedesPostToNewOwner) {
+    struct Receiver : iObject {
+        iSemaphore changing, posted;
+        bool notify = true;
+        std::vector<int> order;
+        bool event(iEvent* e) override {
+            if (e->type() == iEvent::ThreadChange && notify) {
+                notify = false;
+                changing.release();
+                EXPECT_TRUE(posted.tryAcquire(1, 3000));
+            }
+            if (e->type() >= iEvent::User) {
+                order.push_back(e->type() - iEvent::User);
+                return true;
+            }
+            return iObject::event(e);
+        }
+    } receiver;
+    iThread worker;
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User));
+    std::thread producer([&] {
+        EXPECT_TRUE(receiver.changing.tryAcquire(1, 3000));
+        iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User + 1));
+        receiver.posted.release();
+    });
+    EXPECT_TRUE(receiver.moveToThread(&worker));
+    producer.join();
+    iCoreApplication::postEvent(&receiver, new iEvent(iEvent::User + 2));
+    ASSERT_TRUE(receiver.moveToThread(iThread::currentThread()));
+    iCoreApplication::dispatchPostedEvents(&receiver);
+    EXPECT_EQ((std::vector<int>{0, 1, 2}), receiver.order);
+}
+
 /**
  * Test: moveToThread hands both queue tiers over in posting order
  *
@@ -2467,9 +3235,8 @@ TEST_F(ObjectExtendedTest, MoveToThreadPreservesPostingOrder) {
 /**
  * Test: a subtree migration carries every member's own queue, each still in order
  *
- * moveToThread walks the tree object by object, so a child whose events are left behind
- * still leaves the parent looking correct. Only checking the children catches that, and
- * ordering is per receiver: events aimed at different objects are never sequenced.
+ * Check delivery to every child, including when the destination already runs
+ * its event loop. The batch order across receivers is tested separately.
  */
 TEST_F(ObjectExtendedTest, MoveToThreadCarriesChildQueues) {
     class OrderEvent : public iEvent {
@@ -2537,7 +3304,7 @@ TEST_F(ObjectExtendedTest, MoveToThreadCarriesChildQueues) {
 /**
  * Test: concurrent deleteLater() queues exactly one deferred deletion
  *
- * compressEvent() arms a per-object flag from whichever thread posts. A plain
+ * postEvent() arms a per-object atomic flag from whichever thread posts. A plain
  * test-then-set lets two posters both queue one and double-delete the receiver.
  */
 TEST_F(ObjectExtendedTest, ConcurrentDeleteLaterQueuesOnce) {

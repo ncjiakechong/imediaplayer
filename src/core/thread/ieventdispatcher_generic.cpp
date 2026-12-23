@@ -17,6 +17,7 @@
 #include "core/io/ilog.h"
 #include "core/kernel/ipoll.h"
 
+#include "kernel/itimerinfo.h"
 #include "thread/ieventdispatcher_generic.h"
 #include "thread/ithread_p.h"
 
@@ -95,6 +96,7 @@ iEventDispatcher_generic::iEventDispatcher_generic(iObject *parent)
     : iEventDispatcher(parent)
     , m_inCheckOrPrepare(0)
     , m_sourceCount(0)
+    , m_interrupted(0)
     , m_postSource(IX_NULLPTR)
     , m_timerSource(IX_NULLPTR)
 {
@@ -118,14 +120,25 @@ iEventDispatcher_generic::~iEventDispatcher_generic()
     m_postSource->deref();
     m_postSource = IX_NULLPTR;
 
-    std::map<int, std::list<iEventSource*> >::iterator mapIt;
+    std::map<int, SourceBucket>::iterator mapIt;
     for (mapIt = m_sources.begin(); mapIt != m_sources.end(); ++mapIt) {
-        std::list<iEventSource*>& list = mapIt->second;
+        SourceBucket& bucket = mapIt->second;
 
-        while (!list.empty()) {
-            iEventSource* source = list.front();
+        while (!bucket.regularSources.empty()) {
+            iEventSource* source = bucket.regularSources.front();
             if (IX_NULLPTR == source) {
-                list.pop_front();
+                bucket.regularSources.pop_front();
+                continue;
+            }
+            int result = source->detach();
+            IX_ASSERT(result == 0);
+            (void) result;
+        }
+
+        while (!bucket.fdSources.empty()) {
+            iEventSource* source = bucket.fdSources.front();
+            if (IX_NULLPTR == source) {
+                bucket.fdSources.pop_front();
                 continue;
             }
             int result = source->detach();
@@ -145,62 +158,46 @@ void iEventDispatcher_generic::wakeUp()
 
 void iEventDispatcher_generic::interrupt()
 {
+    m_interrupted = 1;
     wakeUp();
 }
 
 bool iEventDispatcher_generic::processEvents(iEventLoop::ProcessEventsFlags flags, int maxPriority)
 {
-    bool result = false;
+    if (m_inCheckOrPrepare) {
+        ilog_warn("called recursively from within a source's check() or prepare() member.");
+        return false;
+    }
+
+    const auto takeInterrupt = [this] {
+        return m_interrupted.value() && m_interrupted.testAndSet(1, 0);
+    };
     const bool canWait = (flags & iEventLoop::WaitForMoreEvents);
-
-    do {
-        result = eventIterate(canWait, true, maxPriority);
-    } while (!result && canWait);
-
-    return result;
-}
-
-void iEventDispatcher_generic::reregisterTimer(int timerId, xint64 interval, TimerType timerType, iObject *object, xintptr userdata)
-{
-    if ((timerId < 1) || interval < 0 || !object) {
-        ilog_warn("invalid arguments");
-        return;
-    } else if ((thread() != object->thread()) || (thread() != iThread::currentThread())) {
-        ilog_warn("timers cannot be started from another thread");
-        return;
-    }
-
-    m_timerSource->timerList.registerTimer(timerId, interval, timerType, object, userdata);
-}
-
-bool iEventDispatcher_generic::unregisterTimer(int timerId)
-{
-    if (timerId < 1) {
-        ilog_warn("invalid argument");
+    if (takeInterrupt() && canWait)
         return false;
-    } else if (thread() != iThread::currentThread()) {
-        ilog_warn("timer cannot be stopped from another thread");
-        return false;
-    }
 
-    return m_timerSource->timerList.unregisterTimer(timerId);
+    for (;;) {
+        const bool dispatched = eventIterate(canWait, maxPriority);
+        // Consume an interrupt even when the same poll also delivered events.
+        if (takeInterrupt() || dispatched || !canWait)
+            return dispatched;
+    }
 }
 
-bool iEventDispatcher_generic::unregisterTimers(iObject *object, bool releaseId)
-{
-    if (thread() != iThread::currentThread()) {
-        ilog_warn("timers cannot be stopped from another thread");
-        return false;
-    }
+void iEventDispatcher_generic::registerTimer(int timerId, xint64 interval, TimerType timerType, iObject *object, xintptr userdata)
+{ m_timerSource->timerList.registerTimer(timerId, interval, timerType, object, userdata); }
 
-    return m_timerSource->timerList.unregisterTimers(object, releaseId);
-}
+void iEventDispatcher_generic::unregisterTimer(int timerId)
+{ m_timerSource->timerList.unregisterTimer(timerId); }
 
-std::list<iEventDispatcher::TimerInfo> iEventDispatcher_generic::registeredTimers(iObject *object) const
+void iEventDispatcher_generic::unregisterTimers(iObject *object)
+{ m_timerSource->timerList.unregisterTimers(object); }
+
+std::list<iTimerInfoList::TimerInfo> iEventDispatcher_generic::registeredTimers(iObject *object) const
 {
     if (!object) {
         ilog_warn("invalid argument");
-        return std::list<iEventDispatcher::TimerInfo>();
+        return std::list<iTimerInfoList::TimerInfo>();
     }
 
     return m_timerSource->timerList.registeredTimers(object);
@@ -208,14 +205,13 @@ std::list<iEventDispatcher::TimerInfo> iEventDispatcher_generic::registeredTimer
 
 xint64 iEventDispatcher_generic::remainingTimeNSecs(int timerId)
 {
-    if (timerId < 1) {
-        ilog_warn("invalid argument");
+    if (timerId <= 0) {
+        ilog_warn("invalid timer id");
         return -1;
     }
 
     return m_timerSource->timerList.timerRemainingTime(timerId);
 }
-
 
 int iEventDispatcher_generic::addEventSource(iEventSource* source)
 {
@@ -225,10 +221,28 @@ int iEventDispatcher_generic::addEventSource(iEventSource* source)
     }
 
     source->ref();
-    std::list<iEventSource*>& item = m_sources[source->priority()];
-    item.push_back(source);
+    SourceBucket& bucket = m_sources[source->priority()];
+    if ((source->flags() & IX_EVENT_SOURCE_DEFAULT_MASK) == IX_EVENT_SOURCE_DEFAULT_MASK)
+        bucket.fdSources.push_back(source);
+    else
+        bucket.regularSources.push_back(source);
     ++m_sourceCount;
     return 0;
+}
+
+static bool unlinkSource(std::list<iEventSource*>& list, iEventSource* source, bool keepSlot)
+{
+    for (std::list<iEventSource*>::iterator it = list.begin(); it != list.end(); ++it) {
+        if ((*it) != source)
+            continue;
+
+        if (keepSlot)
+            *it = IX_NULLPTR;
+        else
+            list.erase(it);
+        return true;
+    }
+    return false;
 }
 
 int iEventDispatcher_generic::removeEventSource(iEventSource* source)
@@ -238,31 +252,25 @@ int iEventDispatcher_generic::removeEventSource(iEventSource* source)
         return -1;
     }
 
-    std::map<int, std::list<iEventSource*> >::iterator it;
+    std::map<int, SourceBucket>::iterator it;
     it = m_sources.find(source->priority());
     if (it == m_sources.end()) {
         return -1;
     }
 
-    std::list<iEventSource*>& item = it->second;
-    std::list<iEventSource*>::iterator listIt;
-    for (listIt = item.begin(); listIt != item.end(); ++listIt) {
-        if ((*listIt) == source) {
-            --m_sourceCount;
-            if (m_inCheckOrPrepare)
-                *listIt = IX_NULLPTR;
-            else
-                item.erase(listIt);
-            source->deref();
-            break;
-        }
+    // A newly attached fd-only source stays in regularSources until eventCheck() moves it out.
+    SourceBucket& bucket = it->second;
+    if (unlinkSource(bucket.regularSources, source, m_inCheckOrPrepare > 0)
+        || unlinkSource(bucket.fdSources, source, false)) {
+        --m_sourceCount;
+        source->deref();
     }
 
     IX_ASSERT(m_sourceCount >= 0);
     return 0;
 }
 
-int iEventDispatcher_generic::addPoll(iPollFD* fd, iEventSource* /*source*/)
+int iEventDispatcher_generic::addPoll(iPollFD* fd, iEventSource* source)
 {
     IX_ASSERT(fd);
     if (thread() != iThread::currentThread()) {
@@ -270,46 +278,42 @@ int iEventDispatcher_generic::addPoll(iPollFD* fd, iEventSource* /*source*/)
         return -1;
     }
 
-    fd->revents = 0;
-    return m_poller.addFd(fd);
+    return m_poller.addFd(fd, source);
 }
 
-int iEventDispatcher_generic::removePoll(iPollFD* fd, iEventSource*)
+int iEventDispatcher_generic::removePoll(iPollFD* fd, iEventSource* source)
 {
     if (thread() != iThread::currentThread()) {
         ilog_warn("fd cannot be removed from another thread");
         return -1;
     }
 
-    return m_poller.removeFd(fd);
+    return m_poller.removeFd(fd, source);
 }
 
-int iEventDispatcher_generic::updatePoll(iPollFD* fd, iEventSource*)
+int iEventDispatcher_generic::updatePoll(iPollFD* fd, iEventSource* source)
 {
-    return m_poller.updateFd(fd);
-}
-
-bool iEventDispatcher_generic::eventPrepare(int* priority, xint64* timeout)
-{
-    if (m_inCheckOrPrepare) {
-        ilog_warn("called recursively from within a source's check() or prepare() member.");
-        return false;
+    if (thread() != iThread::currentThread()) {
+        ilog_warn("fd cannot be updated from another thread");
+        return -1;
     }
 
-    /* Prepare all sources */
-    xint64 current_timeout = -1;
-    int n_ready = 0;
-    int current_priority = std::numeric_limits<int>::max();
+    return m_poller.updateFd(fd, source);
+}
 
-    std::map<int, std::list<iEventSource*> >::iterator mapIt;
+void iEventDispatcher_generic::eventPrepare(xint64* timeout, PollContext* pollCtx)
+{
+    /* Prepare non-fd-only sources */
+    xint64 current_timeout = -1;
+
+    std::map<int, SourceBucket>::iterator mapIt;
     for (mapIt = m_sources.begin(); mapIt != m_sources.end(); ++mapIt) {
         const int bucket_priority = mapIt->first;
 
-        if ((n_ready > 0) && (bucket_priority > current_priority))
+        if (bucket_priority > pollCtx->maxPriority)
             break;
 
-        std::list<iEventSource*>& list = mapIt->second;
-        xint64 sourceTimeout = -1;
+        std::list<iEventSource*>& list = mapIt->second.regularSources;
 
         std::list<iEventSource*>::iterator listIt;
         for (listIt = list.begin(); listIt != list.end();) {
@@ -320,11 +324,13 @@ bool iEventDispatcher_generic::eventPrepare(int* priority, xint64* timeout)
             }
             ++listIt;
             source->ref();
-            bool result = false;
+            // Still ready from an earlier outranked round or an outer loop's batch: queue it here too.
+            bool ready = (source->flags() & IX_EVENT_SOURCE_READY) != 0;
+            xint64 sourceTimeout = -1;
 
-            if (!(source->flags() & IX_EVENT_SOURCE_READY)) {
+            if (!ready && !(source->flags() & IX_EVENT_SOURCE_DEFAULT_PREPARE)) {
                 ++m_inCheckOrPrepare;
-                result = source->detectablePrepare(&sourceTimeout);
+                ready = source->detectablePrepare(&sourceTimeout);
                 --m_inCheckOrPrepare;
             }
 
@@ -332,13 +338,9 @@ bool iEventDispatcher_generic::eventPrepare(int* priority, xint64* timeout)
                 source->deref();
                 continue;
             }
-            if (result)
-                source->setFlags(source->flags() | IX_EVENT_SOURCE_READY);
-
-            if (source->flags() & IX_EVENT_SOURCE_READY) {
-                ++n_ready;
+            if (ready || (source->flags() & IX_EVENT_SOURCE_READY)) {
+                addCandidate(source, pollCtx);
                 current_timeout = 0;
-                current_priority = bucket_priority;
             }
             source->deref();
 
@@ -353,37 +355,23 @@ bool iEventDispatcher_generic::eventPrepare(int* priority, xint64* timeout)
         }
     }
 
-
-    if (priority)
-      *priority = current_priority;
-
-    if (timeout)
-        *timeout = current_timeout;
-
-    return (n_ready > 0);
+    *timeout = pollCtx->pendingDispatches->empty() ? current_timeout : 0;
 }
 
-
-bool iEventDispatcher_generic::eventCheck(int max_priority, std::vector<iEventSource *> *pendingDispatches)
+void iEventDispatcher_generic::eventCheck(PollContext* pollCtx)
 {
-    if (m_inCheckOrPrepare) {
-        ilog_warn ("called recursively from within a source's check() or prepare() member.");
-        return false;
-    }
-
-    if (m_wakeUpRec.revents) {
+    if (m_wakeUpRec.pfd.revents) {
         m_wakeup.acknowledge();
     }
 
-    int n_ready = 0;
-    std::map<int, std::list<iEventSource*> >::iterator mapIt;
+    std::map<int, SourceBucket>::iterator mapIt;
     for (mapIt = m_sources.begin(); mapIt != m_sources.end(); ++mapIt) {
         const int bucket_priority = mapIt->first;
 
-        if ((n_ready > 0) && (bucket_priority > max_priority))
+        if (bucket_priority > pollCtx->maxPriority)
             break;
 
-        std::list<iEventSource*>& list = mapIt->second;
+        std::list<iEventSource*>& list = mapIt->second.regularSources;
         std::list<iEventSource*>::iterator listIt;
         for (listIt = list.begin(); listIt != list.end();) {
             iEventSource* source = *listIt;
@@ -391,58 +379,61 @@ bool iEventDispatcher_generic::eventCheck(int max_priority, std::vector<iEventSo
                 listIt = list.erase(listIt);
                 continue;
             }
-            ++listIt;
+            std::list<iEventSource*>::iterator cur = listIt++;
+            if ((source->flags() & IX_EVENT_SOURCE_DEFAULT_MASK) == IX_EVENT_SOURCE_DEFAULT_MASK) {
+                mapIt->second.fdSources.splice(mapIt->second.fdSources.end(), list, cur);
+                continue;
+            }
+            if (source->flags() & IX_EVENT_SOURCE_READY)
+                continue;
+
             source->ref();
-            bool result = false;
+            ++m_inCheckOrPrepare;
+            bool result = source->detectableCheck();
+            --m_inCheckOrPrepare;
 
-            if (!(source->flags() & IX_EVENT_SOURCE_READY)) {
-                ++m_inCheckOrPrepare;
-                result = source->detectableCheck();
-                --m_inCheckOrPrepare;
-            }
+            if ((source->dispatcher() == this) && result)
+                addCandidate(source, pollCtx);
 
-            if (source->dispatcher() != this) {
-                source->deref();
-                continue;
-            }
-            if (result)
-                source->setFlags(source->flags() | IX_EVENT_SOURCE_READY);
+            // Neither prepare() nor check() is overridden: from now on only its fds make it ready.
+            if ((*cur == source) && ((source->flags() & IX_EVENT_SOURCE_DEFAULT_MASK) == IX_EVENT_SOURCE_DEFAULT_MASK))
+                mapIt->second.fdSources.splice(mapIt->second.fdSources.end(), list, cur);
 
-            if (!(source->flags() & IX_EVENT_SOURCE_READY)) {
-                source->deref();
-                continue;
-            }
-
-            ++n_ready;
-            max_priority = bucket_priority;
-            if (pendingDispatches) {
-                pendingDispatches->push_back(source);
-                source->ref();
-            }
             source->deref();
         }
     }
-
-    return (n_ready > 0);
 }
 
-void iEventDispatcher_generic::eventDispatch(std::vector<iEventSource *>* pendingDispatches)
+bool iEventDispatcher_generic::eventDispatch(PollContext* pollCtx)
 {
+    std::vector<iEventSource *>* pendingDispatches = pollCtx->pendingDispatches;
     IX_ASSERT(pendingDispatches);
+    bool dispatched = false;
+    const int maxPriority = pollCtx->maxPriority;
     std::vector<iEventSource*>::const_iterator it;
 
     for (it = pendingDispatches->begin(); it != pendingDispatches->end(); ++it) {
         bool need_deattch = false;
         iEventSource* source = *it;
 
-        // A source re-attached during check() can be queued twice; READY is cleared on first dispatch.
+        // Listed twice, detached, or already dispatched by a nested loop.
         if (source->dispatcher() != this || !(source->flags() & IX_EVENT_SOURCE_READY)) {
+            source->deref();
+            continue;
+        }
+
+        // Outranked by a higher-priority source: pure fd sources are re-polled next round,
+        // while regular sources keep READY so one-shot prepare/check readiness is not lost.
+        if (source->priority() > maxPriority) {
+            if ((source->flags() & IX_EVENT_SOURCE_DEFAULT_MASK) == IX_EVENT_SOURCE_DEFAULT_MASK)
+                source->setFlags(source->flags() & ~IX_EVENT_SOURCE_READY);
             source->deref();
             continue;
         }
 
         source->setFlags(source->flags() & ~IX_EVENT_SOURCE_READY);
         need_deattch = !source->detectableDispatch();
+        dispatched = true;
 
         /* Note: this depends on the fact that we can't switch
          * sources from one main context to another */
@@ -451,6 +442,8 @@ void iEventDispatcher_generic::eventDispatch(std::vector<iEventSource *>* pendin
 
         source->deref();
     }
+
+    return dispatched;
 }
 
 static void disablePollFd(iPollFD* fd, void* userdata)
@@ -463,41 +456,58 @@ static void enablePollFd(iPollFD* fd, void* userdata)
     static_cast<iPoller*>(userdata)->enableFd(fd);
 }
 
+void iEventDispatcher_generic::addCandidate(iEventSource* source, PollContext* ctx)
+{
+    const int prio = source->priority();
+    if (prio > ctx->maxPriority)
+        return;
+
+    ctx->maxPriority = prio;
+    source->setFlags(source->flags() | IX_EVENT_SOURCE_READY);
+    if (!ctx->pendingDispatches->empty() && ctx->pendingDispatches->back() == source)
+        return;
+
+    source->ref();
+    ctx->pendingDispatches->push_back(source);
+}
+
+void iEventDispatcher_generic::collectReadyFd(iPollFD* fd, void* userdata, void* context)
+{
+    // userdata is the owning source; the dispatcher's own wakeup fd has none.
+    if (IX_NULLPTR == userdata)
+        return;
+
+    iEventSource* source = static_cast<iEventSource*>(userdata);
+    if ((source->flags() & IX_EVENT_SOURCE_DEFAULT_MASK) != IX_EVENT_SOURCE_DEFAULT_MASK)
+        return;
+
+    if ((fd->pfd.revents & (fd->pfd.events | IX_IO_ERR | IX_IO_HUP)) == 0)
+        return;
+
+    addCandidate(source, static_cast<PollContext*>(context));
+}
+
 void iEventDispatcher_generic::forEachPollAbove(int priority, void (*fn)(iPollFD*, void*), void* userdata)
 {
     if (priority >= std::numeric_limits<int>::max())
         return;
 
-    std::map<int, std::list<iEventSource*> >::reverse_iterator it = m_sources.rbegin();
-    std::map<int, std::list<iEventSource*> >::reverse_iterator rend = m_sources.rend();
+    std::map<int, SourceBucket>::reverse_iterator it = m_sources.rbegin();
+    std::map<int, SourceBucket>::reverse_iterator rend = m_sources.rend();
     for (; it != rend && it->first > priority; ++it) {
-        std::list<iEventSource*>::iterator src = it->second.begin();
-        std::list<iEventSource*>::iterator srcEnd = it->second.end();
-        for (; src != srcEnd; ++src) {
+        SourceBucket& bucket = it->second;
+        for (std::list<iEventSource*>::iterator src = bucket.regularSources.begin(); src != bucket.regularSources.end(); ++src) {
+            if (*src) (*src)->pollIterate(fn, userdata);
+        }
+        for (std::list<iEventSource*>::iterator src = bucket.fdSources.begin(); src != bucket.fdSources.end(); ++src) {
             if (*src) (*src)->pollIterate(fn, userdata);
         }
     }
 }
 
-bool iEventDispatcher_generic::eventIterate(bool block, bool dispatch, int maxPriority)
+bool iEventDispatcher_generic::eventIterate(bool block, int maxPriority)
 {
-    bool some_ready;
-    int max_priority = std::numeric_limits<int>::max();
     xint64 timeout = -1;
-
-    eventPrepare(&max_priority, &timeout);
-
-    if (!block)
-        timeout = 0;
-
-    if (maxPriority < max_priority)
-        max_priority = maxPriority;
-
-    forEachPollAbove(max_priority, disablePollFd, &m_poller);
-    xint32 ret = m_poller.wait(timeout);
-    forEachPollAbove(max_priority, enablePollFd, &m_poller);
-    if (ret < 0)
-        ilog_warn("poll error:", ret);
 
     std::vector<iEventSource *> pendingDispatches;
     m_pendingDispatches.swap(pendingDispatches);
@@ -506,14 +516,34 @@ bool iEventDispatcher_generic::eventIterate(bool block, bool dispatch, int maxPr
     if (pendingDispatches.capacity() < (size_t)m_sourceCount) {
         pendingDispatches.reserve(m_sourceCount + 4);
     }
-    
-    some_ready = eventCheck(max_priority, &pendingDispatches);
 
-    if (dispatch)
-      eventDispatch(&pendingDispatches);
+    PollContext pollCtx;
+    pollCtx.pendingDispatches = &pendingDispatches;
+    pollCtx.maxPriority = maxPriority;
 
+    eventPrepare(&timeout, &pollCtx);
+
+    if (!block)
+        timeout = 0;
+
+    // Without a limit from the caller, addCandidate() and eventCheck() already stop at the best
+    // ready level, so fds only need masking when the caller asked for one.
+    const bool masked = (maxPriority < std::numeric_limits<int>::max());
+    const int maskPriority = pollCtx.maxPriority;
+    if (masked)
+        forEachPollAbove(maskPriority, disablePollFd, &m_poller);
+    xint32 ret = m_poller.wait(timeout, collectReadyFd, &pollCtx);
+    if (masked)
+        forEachPollAbove(maskPriority, enablePollFd, &m_poller);
+    if (ret < 0)
+        ilog_warn("poll error:", ret);
+
+    eventCheck(&pollCtx);
+    const bool dispatched = eventDispatch(&pollCtx);
+
+    pendingDispatches.clear();
     m_pendingDispatches.swap(pendingDispatches);
-    return some_ready;
+    return dispatched;
 }
 
 } // namespace iShell

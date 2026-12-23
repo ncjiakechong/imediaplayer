@@ -62,23 +62,20 @@ static void addrToString(const struct sockaddr_storage& ss, iString& outAddr, xu
 class iTcpEventSource : public iEventSource
 {
 public:
-    iTcpEventSource(iTcpDevice* device, int priority = IX_PRIORITY_IO)
+    iTcpEventSource(iTcpDevice* device, int priority = IX_PRIORITY_DEFAULT)
         : iEventSource(iLatin1StringView("iTcpEventSource"), priority)
         , m_device(device)
         , m_readPaused(false)
     {
-        m_pollFd.fd = -1;
-        m_pollFd.events = 0;  // No events initially
-        m_pollFd.revents = 0;
         // Create poll FD for socket, but don't add it yet
         // Will be added when configEventAbility is called
         if (m_device && m_device->socketDescriptor() >= 0) {
-            m_pollFd.fd = m_device->socketDescriptor();
+            m_pollFd.pfd.fd = m_device->socketDescriptor();
         }
     }
 
     ~iTcpEventSource() {
-        if (m_pollFd.events) {
+        if (m_pollFd.pfd.events) {
             removePoll(&m_pollFd);
         }
     }
@@ -98,47 +95,38 @@ public:
 
     // A nested loop must not keep reporting readable data that the outer read owns.
     void suspendRead() {
-        if (m_readPaused || !(m_pollFd.events & IX_IO_IN)) return;
-        setEvents(m_pollFd.events & ~IX_IO_IN);
+        if (m_readPaused || !(m_pollFd.pfd.events & IX_IO_IN)) return;
+        setEvents(m_pollFd.pfd.events & ~IX_IO_IN);
         m_readPaused = true;
     }
 
     void resumeRead() {
         if (!m_readPaused) return;
         m_readPaused = false;
-        setEvents(m_pollFd.events | IX_IO_IN);
+        setEvents(m_pollFd.pfd.events | IX_IO_IN);
     }
 
     void setEvents(xint32 newEvents) {
-        if (!newEvents && m_pollFd.events) {
+        if (!newEvents && m_pollFd.pfd.events) {
             removePoll(&m_pollFd);
-            m_pollFd.events = 0;
+            m_pollFd.pfd.events = 0;
             return;
         }
 
         // If not added yet and we need events, add poll
-        if (!m_pollFd.events && newEvents) {
-            m_pollFd.events = newEvents;
+        if (!m_pollFd.pfd.events && newEvents) {
+            m_pollFd.pfd.events = newEvents;
             addPoll(&m_pollFd);
             return;
         }
 
-        if(newEvents == m_pollFd.events) {
+        if(newEvents == m_pollFd.pfd.events) {
             return; // No change
         }
     
         // If already added, check if events changed
-        m_pollFd.events = newEvents;
+        m_pollFd.pfd.events = newEvents;
         updatePoll(&m_pollFd);
-    }
-
-    bool prepare(xint64 */*timeout*/) IX_OVERRIDE {
-        return false;
-    }
-
-    bool check() IX_OVERRIDE {
-        bool hasError = (m_pollFd.revents & (IX_IO_ERR | IX_IO_HUP)) != 0;
-        return (m_pollFd.revents & m_pollFd.events) || hasError;
     }
 
     bool dispatch() IX_OVERRIDE {
@@ -150,10 +138,10 @@ public:
             return true;
         }
 
-        bool readReady = (m_pollFd.revents & IX_IO_IN) != 0;
-        bool writeReady = (m_pollFd.revents & IX_IO_OUT) != 0;
-        bool hasError = (m_pollFd.revents & (IX_IO_ERR | IX_IO_HUP)) != 0;
-        m_pollFd.revents = 0;
+        bool readReady = (m_pollFd.pfd.revents & IX_IO_IN) != 0;
+        bool writeReady = (m_pollFd.pfd.revents & IX_IO_OUT) != 0;
+        bool hasError = (m_pollFd.pfd.revents & (IX_IO_ERR | IX_IO_HUP)) != 0;
+        m_pollFd.pfd.revents = 0;
 
         if (tcp->role() == iINCDevice::ROLE_CLIENT && writeReady && !tcp->isOpen()) {
             tcp->handleConnectionComplete();
@@ -176,7 +164,7 @@ public:
         }
 
         if (hasError) {
-            ilog_debug("[", tcp->peerAddress(), "] Socket error occurred fd:", m_pollFd.fd, " events:", m_pollFd.revents, " error: ", hasError);
+            ilog_debug("[", tcp->peerAddress(), "] Socket error occurred fd:", m_pollFd.pfd.fd, " events:", m_pollFd.pfd.revents, " error: ", hasError);
             IEMIT tcp->errorOccurred(INC_ERROR_CHANNEL);
             return false;
         }

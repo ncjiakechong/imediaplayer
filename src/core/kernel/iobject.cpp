@@ -9,6 +9,8 @@
 /////////////////////////////////////////////////////////////////
 
 #include <new>
+#include <memory>
+#include <mutex>
 #include <cstring>
 #ifdef IX_HAVE_CXX11
 #include <algorithm>
@@ -24,6 +26,7 @@
 #include "thread/iorderedmutexlocker_p.h"
 #include "core/utils/ivarlengtharray.h"
 #include "core/global/iglobalstatic.h"
+#include "kernel/itimerinfo.h"
 #include "thread/ithread_p.h"
 #include "core/io/ilog.h"
 
@@ -91,15 +94,17 @@ struct iObject::_iObjectConnectionList
     IX_DISABLE_COPY(_iObjectConnectionList)
 };
 
-class  iMetaCallEvent : public iEvent
+class iMetaCallEvent : public iEvent
 {
 public:
-    iMetaCallEvent(iSemaphore* semph = IX_NULLPTR);
-    ~iMetaCallEvent();
+    iMetaCallEvent(iSemaphore* semph = IX_NULLPTR, iThreadData* blockingCaller = IX_NULLPTR, bool* delivered = IX_NULLPTR);
+    virtual ~iMetaCallEvent();
 
     void* arg(_iConnection* conn, void* arg, _iConnection::ArgumentWrapper wrapper, _iConnection::ArgumentDeleter deleter, bool userWrapper = true);
 
+    bool* deliveredFlag;
     iSemaphore* semaphore;
+    iThreadData* callerThread;
     _iConnection* connection;
     _iConnection::ArgumentWrapper argWrapper;
     _iConnection::ArgumentDeleter argDeleter;
@@ -111,13 +116,19 @@ public:
     } connStorage;
 };
 
-iMetaCallEvent::iMetaCallEvent(iSemaphore* semph)
-    : iEvent(MetaCall), semaphore(semph), connection(IX_NULLPTR), argWrapper(IX_NULLPTR), argDeleter(IX_NULLPTR)
+iMetaCallEvent::iMetaCallEvent(iSemaphore* semph, iThreadData* blockingCaller, bool* delivered)
+    : iEvent(MetaCall)
+    , deliveredFlag(delivered)
+    , semaphore(semph)
+    , callerThread(blockingCaller)
+    , connection(IX_NULLPTR)
+    , argWrapper(IX_NULLPTR)
+    , argDeleter(IX_NULLPTR)
 {}
 
 iMetaCallEvent::~iMetaCallEvent()
 {
-    if (arguments.size() > 0 && argDeleter)
+    if (argDeleter)
         argDeleter(arguments.data(), false);
 
     if (connection)
@@ -125,6 +136,11 @@ iMetaCallEvent::~iMetaCallEvent()
 
     if (semaphore)
         semaphore->release();
+}
+
+const iThreadData* iThreadData::blockingCaller(const iEvent* event)
+{
+    return event->type() == iEvent::MetaCall ? static_cast<const iMetaCallEvent*>(event)->callerThread : IX_NULLPTR;
 }
 
 void* iMetaCallEvent::arg(_iConnection* conn, void* arg, _iConnection::ArgumentWrapper wrapper, _iConnection::ArgumentDeleter deleter, bool userWrapper)
@@ -138,11 +154,11 @@ void* iMetaCallEvent::arg(_iConnection* conn, void* arg, _iConnection::ArgumentW
     IX_ASSERT(wrapper);
     int size = 0;
     argWrapper = wrapper;
-    argDeleter = deleter;
     argWrapper(IX_NULLPTR, IX_NULLPTR, &size);
     if (size > 0) {
         arguments.resize(size);
         argWrapper(arg, arguments.data(), IX_NULLPTR);
+        argDeleter = deleter; // Only a fully constructed tuple needs destruction.
     }
 
     return arguments.data();
@@ -213,11 +229,11 @@ const _iProperty* iMetaObject::property(const iLatin1StringView& name) const
 }
 
 iObject::iObject(iObject *parent)
-    : m_wasDeleted(false)
-    , m_isDeletingChildren(false)
-    , m_deleteLaterCalled(false)
-    , m_quitCalled(false)
+    : m_isDeletingChildren(false)
+    , m_deleteLaterCalled(0)
+    , m_quitCalled(0)
     , m_blockSig(0)
+    , m_postState(0)
     , m_inFlight(0)
     , m_postedEvents(0)
     , m_threadData(iThreadData::current())
@@ -233,11 +249,11 @@ iObject::iObject(iObject *parent)
 }
 
 iObject::iObject(const iString& name, iObject* parent)
-    : m_wasDeleted(false)
-    , m_isDeletingChildren(false)
-    , m_deleteLaterCalled(false)
-    , m_quitCalled(false)
+    : m_isDeletingChildren(false)
+    , m_deleteLaterCalled(0)
+    , m_quitCalled(0)
     , m_blockSig(0)
+    , m_postState(0)
     , m_inFlight(0)
     , m_postedEvents(0)
     , m_objName(name)
@@ -255,18 +271,35 @@ iObject::iObject(const iString& name, iObject* parent)
 
 iObject::~iObject()
 {
-    {
-        iScopedLock<iMutex> locker(m_signalSlotLock);
-        m_wasDeleted = true;
-    }
+    // Close both connect() and postEvent() before waiting for publishers.
+    iMutex::ScopedLock lock(m_signalSlotLock);
+    m_postState += iThreadData::Closing;
+    // Disconnect may still unlink m_senders after we unlock, but
+    // connectImpl() cannot add a connection once Closing is set.
+    bool hadConnections = m_connectionLists.load() || m_senders;
+    lock.unlock();
+
+    iThreadData::AffinityGuard::waitIfMoving(this);
+    while (m_postState.value() & iThreadData::AccessMask)
+        iThread::yieldCurrentThread();
 
     m_blockSig = 0; // unblock signals so we always emit destroyed()
 
-    // Remove all posted events ASAP to prevent them from being delivered
-    // to a partially destructed object. This must be done before emitting
-    // destroyed() signal as the signal handlers might post new events.
-    while (m_inFlight.value() > 0) { iThread::yieldCurrentThread(); }
-    removeEvents(iEvent::None);
+    // Closing + AccessMask == 0 guarantees all prior publications have landed
+    // and further publications (including from destroyed()) are rejected.
+    // Cancel the existing batch once, before any reentrant callbacks.
+    if (m_postedEvents > 0) {
+        iEvent* pendings = m_threadData.load()->takePostedEvents(this);
+
+        // An event destructor can itself adopt another object.
+        while (IX_NULLPTR != pendings) {
+            iEvent* et = pendings;
+            pendings = et->m_next;
+            et->m_posted = false;
+            --m_postedEvents;
+            delete et;
+        }
+    }
 
     isharedpointer::ExternalRefCountData *refcount = m_refCount.load();
     if (refcount) {
@@ -280,14 +313,17 @@ iObject::~iObject()
         refcount->weakDeref();
     }
 
-    IEMIT destroyed(this);
+    // Closing is already published under m_signalSlotLock, so no new outgoing
+    // connection can attach; skip emitImpl() (and its TLS lookup) when empty.
+    if (m_connectionLists.load())
+        IEMIT destroyed(this);
 
     if (IX_NULLPTR != m_currentSender) {
         m_currentSender->receiverDeleted();
         m_currentSender = IX_NULLPTR;
     }
 
-    if ((IX_NULLPTR != m_connectionLists.load()) || (IX_NULLPTR != m_senders)) {
+    if (hadConnections) {
         iMutex *signalSlotMutex = &m_signalSlotLock;
         iScopedLock<iMutex> locker(*signalSlotMutex);
         _iObjectConnectionList* connectionListsToRelease = IX_NULLPTR;
@@ -431,47 +467,37 @@ iObject::~iObject()
     if (m_parent)
         setParent(IX_NULLPTR);
 
-    if (!m_runningTimers.isEmpty()) {
-        if (m_threadData == iThreadData::current()) {
-            // unregister pending timers
-            // Cache dispatcher pointer to avoid race condition with double load()
-            iEventDispatcher* dispatcher = m_threadData->dispatcher.load();
-            if (dispatcher) dispatcher->unregisterTimers(this, true);
-        } else {
+    do {
+        if (m_runningTimers.empty())
+            break;
+
+        // Without a dispatcher (stopped, detached or never started) nothing is
+        // scheduled, so whichever thread destroys the object returns the ids.
+        iThreadData* data = m_threadData.load();
+        iEventDispatcher* dispatcher = data->dispatcher.load();
+        if (dispatcher && data != iThreadData::current(false)) {
             ilog_warn("Timers cannot be stopped from another thread");
+            break;
         }
-    }
 
-    while (m_inFlight.value() > 0) { iThread::yieldCurrentThread(); }
-    removeEvents(iEvent::None);
+        if (dispatcher)
+            dispatcher->unregisterTimers(this);
+        for (const RunningTimer& timer : m_runningTimers)
+            iTimerInfoList::releaseTimerId(timer.id);
+    } while (false);
+
+    while (m_inFlight.value() > 0 || (m_postState.value() & iThreadData::AccessMask))
+        iThread::yieldCurrentThread();
     m_threadData->deref();
-}
-
-void iObject::removeEvents(int eventType)
-{
-    if (m_postedEvents <= 0)
-        return;
-
-    if (m_threadData != iThreadData::current()) {
-        ilog_warn("Cannot remove posted events for objects in another thread");
-        return;
-    }
-
-    m_threadData->postEventList.drain();
-    iEvent* pendings = m_threadData->postEventList.take(this, eventType);
-
-    while (IX_NULLPTR != pendings) {
-        iEvent* et = pendings;
-        pendings = et->m_next;
-
-        et->m_posted = false;
-        --m_postedEvents;
-        delete et;
-    }
 }
 
 void iObject::deleteLater()
 {
+    // Avoid allocating a duplicate. postEvent() still arbitrates racing
+    // callers and DeferredDelete events posted directly via m_deleteLaterCalled.
+    if (m_deleteLaterCalled.value())
+        return;
+
     iCoreApplication::postEvent(this, new iDeferredDeleteEvent());
 }
 
@@ -484,97 +510,253 @@ bool iObject::blockSignals(bool block)
 
 iThread* iObject::thread() const
 {
-    return m_threadData->thread.load();
+    iThreadData* current = iThreadData::current(false);
+    if (current && m_threadData.load() == current) {
+        iThreadData::AffinityGuard::waitIfMoving(this);
+        return current->thread.load();
+    }
+    // Protect the gap between loading m_threadData and dereferencing it.
+    // A concurrent adoption can drop the last reference to the old data.
+    iThreadData::AffinityGuard guard(this, iThreadData::AffinityGuard::AllowClosing);
+    return guard.data ? guard.data->thread.load() : IX_NULLPTR;
 }
 
-bool iObject::moveToThread(iThread *targetThread)
+bool iObject::moveToThread(iThread* targetThread)
 {
-    if (targetThread == m_threadData->thread) {
-        // object is already in this thread
-        return true;
-    }
+    struct ThreadDataRef {
+        explicit ThreadDataRef(iThreadData* data) : data(data) { if (data) data->ref(); }
+        ~ThreadDataRef() { if (data) data->deref(); }
+        iThreadData* const data;
+        IX_DISABLE_COPY(ThreadDataRef)
+    };
 
-    if (this == m_threadData->thread) {
+    // Retain the source before the short-lived affinity reservation ends.
+    // It can outlive both this object and its original iThread.
+    ThreadDataRef source(iThreadData::AffinityGuard(this).data);
+    iThreadData* from = source.data;
+    if (!from)
+        return false;
+    if (targetThread == from->thread.load())
+        return true;
+    if (this == from->thread.load()) {
         ilog_warn("Cannot move a thread to another");
         return false;
     }
 
-    if (IX_NULLPTR != m_parent) {
-        ilog_warn("Cannot move objects with a parent");
-        return false;
+    iThreadData* caller = iThreadData::current();
+    const bool adopting = (from != caller);
+    if (adopting) {
+        if (!targetThread || iThread::get2(targetThread) != caller) {
+            ilog_warn("Current thread (", caller->thread.load(), ")"
+                      " is not the object's thread (", from->thread.load(), ").\n"
+                      "Cannot move to target thread (", targetThread, ")\n");
+            return false;
+        }
+        if (!from->beginAdoption(this))
+            return false;
+    } else {
+        if (m_parent) {
+            ilog_warn("Cannot move objects with a parent");
+            return false;
+        }
+        // Only the owner sets these bits, so nothing can slip in between.
+        if (m_postState.value() & (iThreadData::Closing | iThreadData::PreparingMove))
+            return false;
+        m_postState += iThreadData::PreparingMove;
     }
 
-    iThreadData *currentData = iThreadData::current();
-    iThreadData *targetData = targetThread ? iThread::get2(targetThread) : IX_NULLPTR;
-    if ((IX_NULLPTR == m_threadData->thread || !m_threadData->thread.load()->isRunning()) 
-        && (currentData == targetData)) {
-        // One exception to the rule: an object whose thread never started or already
-        // finished may be adopted by the current one. The handover below then walks a
-        // queued tier this thread does not own, which is only sound because that thread
-        // has no event loop to walk it concurrently. Starting it in parallel with this
-        // call breaks that, and the caller is responsible for not doing so.
-        currentData = m_threadData;
-    } else if (m_threadData != currentData) {
-        ilog_warn("Current thread (", currentData->thread.load(), ")"
-                  " is not the object's thread (", m_threadData->thread.load(), ").\n"
-                  "Cannot move to target thread (", targetData ? targetData->thread.load() : IX_NULLPTR,")\n");
+    // ThreadChange handlers are user code: undo the reservation on every way out.
+    struct Reservation {
+        iObject* root;
+        iThreadData* adopted;
+        ~Reservation() {
+            if (root) root->m_postState -= iThreadData::PreparingMove;
+            if (adopted) adopted->endAdoption();
+        }
+    } reservation = { this, adopting ? from : IX_NULLPTR };
 
+    ThreadDataRef target(targetThread ? iThread::get2(targetThread) : new iThreadData(0));
+    if (targetThread && target.data->thread.load() != targetThread)
         return false;
-    }
-
-    // prepare to move
-    moveToThread_helper();
-
-    if (IX_NULLPTR == targetData)
-        targetData = new iThreadData(0);
-
-    // keep currentData alive across the handover
-    currentData->ref();
-
-    // each object carries its own queued events over as its affinity flips
-    setThreadData_helper(currentData, targetData);
-
-    // now currentData can commit suicide if it wants to
-    currentData->deref();
-
+    if (!setThreadData_helper(from, target.data))
+        return false;
+    reservation.root = IX_NULLPTR; // The commit has cleared it.
     return true;
-}
-
-void iObject::setThreadData_helper(iThreadData *currentData, iThreadData *targetData)
-{
-    iScopedLock<iMutex> locker(m_signalSlotLock);
-    if (IX_NULLPTR != m_currentSender) {
-        m_currentSender->receiverDeleted();
-        m_currentSender = IX_NULLPTR;
-    }
-
-    // set new thread data
-    targetData->ref();
-    m_threadData->deref();
-    m_threadData = targetData;
-    locker.unlock();
-
-    while (m_inFlight.value() > 0) { iThread::yieldCurrentThread(); }
-
-    if (m_postedEvents > 0) {
-        currentData->postEventList.drain();
-        iEvent* posted = currentData->postEventList.take(this, iEvent::None);
-        targetData->postEventList.push(posted);
-    }
-
-    for (iObjectList::iterator it = m_children.begin(); it != m_children.end(); ++it) {
-        iObject *child = *it;
-        child->setThreadData_helper(currentData, targetData);
-    }
 }
 
 void iObject::moveToThread_helper()
 {
     iEvent e(iEvent::ThreadChange);
     this->event(&e);
-    for (iObjectList::iterator it = m_children.begin(); it != m_children.end(); ++it) {
-        iObject *child = *it;
-        child->moveToThread_helper();
+    for (iObject* child : m_children) {
+        if (child) child->moveToThread_helper();
+    }
+}
+
+// Validate the tree, notify it, then hand it off in one step: detach timers,
+// freeze and rebind every node, collect its events, publish them as one batch
+// and open the gates again.
+bool iObject::setThreadData_helper(iThreadData* from, iThreadData* to)
+{
+    const bool adopting = (from != iThreadData::current(false));
+    iThread* const targetThread = to->thread.load();
+
+    // Breadth-first: timer restores stay parent-first and the gates open children-first.
+    iVarLengthArray<iObject*, 8> tree;
+    tree.append(this);
+    for (int i = 0; i < tree.size(); ++i) {
+        iObject* node = tree[i];
+        if (node->m_threadData.load() != from || (node->m_postState.value() & iThreadData::Closing))
+            return false;
+        for (iObject* child : node->m_children) {
+            if (child) tree.append(child);
+        }
+    }
+
+    // Handlers may start or stop timers, but must not alter the tree's parent/child links.
+    moveToThread_helper();
+    if (targetThread && to->thread.load() != targetThread)
+        return false;
+
+    // Build the restore chain before detaching timers; prepending in reverse keeps breadth-first order.
+    struct RestoreList {
+        iEvent* head;
+        ~RestoreList() {
+            while (head) {
+                iEvent* next = head->m_next;
+                delete head;
+                head = next;
+            }
+        }
+    } restores = { IX_NULLPTR };
+    if (targetThread) {
+        for (int i = tree.size() - 1; i >= 0; --i) {
+            iObject* node = tree[i];
+            if (node->m_runningTimers.empty())
+                continue;
+            iEvent* restore = new iEvent(iEvent::None);
+            restore->m_internal = true;
+            restore->m_receiver = node;
+            restore->m_next = restores.head;
+            restores.head = restore;
+        }
+    }
+
+    // Drop the schedules on the old owner before freezing the tree. The
+    // objects keep their IDs and parameters until the target restores them.
+    iEventDispatcher* srcDispatcher = adopting ? IX_NULLPTR : from->dispatcher.load();
+    for (iObject* node : tree) {
+        if (node->m_runningTimers.empty())
+            continue;
+        for (RunningTimer& timer : node->m_runningTimers)
+            timer.registered = false;
+        if (srcDispatcher)
+            srcDispatcher->unregisterTimers(node);
+    }
+
+    // The running owner already has exclusive access to the source queue.
+    std::unique_lock<iMutex> queueLock(from->ownership, std::defer_lock);
+    if (adopting)
+        queueLock.lock();
+
+    struct UnfreezeGuard {
+        const iVarLengthArray<iObject*, 8>& tree;
+        int count;
+        void release() {
+            // Children first. Never dereference a node after opening its gate.
+            while (count > 0)
+                tree[--count]->m_postState -= iThreadData::Moving;
+        }
+        ~UnfreezeGuard() { release(); }
+    } unfreeze = {tree, 0};
+
+    bool hasPending = false;
+    for (iObject* node : tree) {
+        node->m_postState += iThreadData::Moving;
+        ++unfreeze.count;
+        while (node->m_postState.value() & iThreadData::AccessMask)
+            iThread::yieldCurrentThread();
+        hasPending |= node->m_postedEvents.value() > 0;
+        if (node->m_currentSender) {
+            node->m_currentSender->receiverDeleted();
+            node->m_currentSender = IX_NULLPTR;
+        }
+        to->ref();
+        node->m_threadData = to;
+        from->deref(); // moveToThread retains the source throughout the handoff.
+    }
+
+    // What the source queue still holds for receivers that no longer live there is this
+    // tree's. An incoming batch never matches: its receivers are rebound before it lands.
+    iEvent* batch = IX_NULLPTR;
+    if (hasPending) {
+        batch = from->postEventList.take([](const iObject* receiver, const void* source) {
+            return receiver->m_threadData.load() != source;
+        }, from);
+    }
+
+    // Retire calls that would block their own caller and superseded restores.
+    // Keep the order of all other events; deletion depths are thread-local.
+    iEvent* retired = IX_NULLPTR;
+    iEvent** link = &batch;
+    while (iEvent* event = *link) {
+        if (iThreadData::blockingCaller(event) == to
+            || (event->m_internal && event->type() == iEvent::None)) {
+            *link = event->m_next;
+            event->m_next = retired;
+            retired = event;
+            event->m_posted = false;
+            --event->m_receiver->m_postedEvents;
+            continue;
+        }
+        if (event->type() == iEvent::DeferredDelete)
+            static_cast<iDeferredDeleteEvent*>(event)->reset();
+        link = &event->m_next;
+    }
+
+    // Only count new restores at commit, after extracting the old queue.
+    for (iEvent* restore = restores.head; restore; restore = restore->m_next) {
+        restore->m_posted = true;
+        ++restore->m_receiver->m_postedEvents;
+    }
+    *link = restores.head;
+    restores.head = IX_NULLPTR;
+    m_postState -= iThreadData::PreparingMove;
+
+    // Publish before unfreeze, and unfreeze before releasing the adoption lock.
+    const bool wake = to->postEventList.pushChain(batch);
+    unfreeze.release();
+    if (queueLock.owns_lock())
+        queueLock.unlock();
+
+    // The target may already have destroyed the receiver. Only local data and
+    // the retained target are safe here. Argument destructors can call user code.
+    if (wake)
+        to->wakeUpDispatcher();
+    bool cancelledCall = false;
+    while (retired) {
+        iEvent* event = retired;
+        retired = event->m_next;
+        cancelledCall |= event->type() == iEvent::MetaCall;
+        delete event;
+    }
+    if (cancelledCall)
+        ilog_warn("BlockingQueuedConnection cancelled: its receiver moved to the calling thread");
+    return true;
+}
+
+void iObject::reregisterTimers()
+{
+    iEventDispatcher* dispatcher = m_threadData->dispatcher.load();
+    if (!dispatcher)
+        return;
+
+    // A stop or restart queued before this event takes precedence, even on ID reuse.
+    for (RunningTimer& timer : m_runningTimers) {
+        if (timer.registered)
+            continue;
+        dispatcher->registerTimer(timer.id, timer.interval, static_cast<TimerType>(timer.type), this, timer.userdata);
+        timer.registered = true;
     }
 }
 
@@ -590,50 +772,63 @@ int iObject::startPreciseTimer(xint64 nsec, xintptr userdata, TimerType timerTyp
         return 0;
     }
 
-    // Cache dispatcher pointer to avoid race condition with double load()
-    iEventDispatcher* dispatcher = m_threadData->dispatcher.load();
-    if (!dispatcher) {
-        ilog_warn("Timers can only be used with threads started with iThread");
-        return 0;
-    }
-    if (m_threadData != iThreadData::current()) {
+    iThreadData* data = m_threadData.load();
+    if (data != iThreadData::current(false)) {
         ilog_warn("Timers cannot be started from another thread");
         return 0;
     }
 
-    int timerId = dispatcher->registerTimer(nsec, timerType, this, userdata);
-    m_runningTimers.append(timerId);
-    return timerId;
+    iThreadData::AffinityGuard::waitIfMoving(this);
+    iEventDispatcher* dispatcher = data->dispatcher.load();
+    if (!dispatcher) {
+        ilog_warn("Timers can only be used with threads started with iThread");
+        return 0;
+    }
+
+    const int id = iTimerInfoList::allocateTimerId();
+    if (id <= 0) {
+        ilog_warn("failed to allocate timer id");
+        return 0;
+    }
+
+    // Record first: a record without a schedule is harmless, the reverse is not.
+    const RunningTimer timer = { id, static_cast<xuint8>(timerType), true, nsec, userdata };
+    m_runningTimers.push_back(timer);
+    dispatcher->registerTimer(id, nsec, timerType, this, userdata);
+    return id;
 }
 
 void iObject::killTimer(int id)
 {
-    if (0 == id) {
-        ilog_warn("id invalid");
+    if (id <= 0) {
+        ilog_warn("invalid timer id");
         return;
     }
 
-    if (m_threadData != iThreadData::current()) {
+    iThreadData* data = m_threadData.load();
+    if (data != iThreadData::current(false)) {
         ilog_warn("Timers cannot be stopped from another thread");
         return;
     }
+    iThreadData::AffinityGuard::waitIfMoving(this);
 
-    int idx = m_runningTimers.indexOf(id);
-    if (idx < 0) {
-        ilog_warn("Error: timer id ", id,
-                  " is not valid for object ", this,
-                  " (", objectName(), "), timer has not been killed");
+    for (RunningTimer& timer : m_runningTimers) {
+        if (timer.id != id)
+            continue;
+
+        iEventDispatcher* dispatcher = data->dispatcher.load();
+        if (timer.registered && dispatcher)
+            dispatcher->unregisterTimer(id);
+        timer = m_runningTimers.back();
+        m_runningTimers.pop_back();
+        // The schedule may be gone (e.g. after restart), but the ID is ours.
+        iTimerInfoList::releaseTimerId(id);
         return;
     }
 
-    // Cache dispatcher pointer to avoid race condition with double load()
-    iEventDispatcher* dispatcher = m_threadData->dispatcher.load();
-    if (dispatcher) {
-        dispatcher->unregisterTimer(id);
-    }
-
-    m_runningTimers[idx] = m_runningTimers.last();
-    m_runningTimers.removeLast();
+    ilog_warn("Error: timer id ", id,
+              " is not valid for object ", this,
+              " (", objectName(), "), timer has not been killed");
 }
 
 void iObject::setParent(iObject *o)
@@ -648,7 +843,7 @@ void iObject::setParent(iObject *o)
     }
 
     if (m_parent) {
-        if (m_wasDeleted
+        if ((m_postState.value() & iThreadData::Closing)
             && m_parent->m_isDeletingChildren
             && (m_parent->m_currentChildBeingDeleted == this)) {
             // don't do anything since deleteChildren() already
@@ -694,14 +889,9 @@ void iObject::destroyed(iObject* obj) ISIGNAL(destroyed, obj)
 
 _iConnection* iObject::takeOrphaned(_iObjectConnectionList* connectionLists)
 {
-    _iConnection* c = IX_NULLPTR;
-    do {
-        c = connectionLists->orphaned.load();
-        if (IX_NULLPTR == c)
-            return IX_NULLPTR;
-    } while (!connectionLists->orphaned.testAndSet(c, IX_NULLPTR));
-
-    return c;
+    if (IX_NULLPTR == connectionLists->orphaned.load())
+        return IX_NULLPTR;
+    return connectionLists->orphaned.exchange(IX_NULLPTR);
 }
 
 void iObject::deleteOrphaned(_iConnection* c)
@@ -920,8 +1110,14 @@ bool iObject::connectImpl(const _iConnection& conn)
     iObject *s = const_cast<iObject*>(conn._sender);
     iObject *r = const_cast<iObject*>(conn._receiver.load());
 
+    // Clone outside the signal locks so user functor copies do not run while holding them.
+    struct Release {
+        void operator()(_iConnection* c) const { c->deref(); }
+    };
+    std::unique_ptr<_iConnection, Release> copy(conn.clone());
+
     iOrderedMutexLocker locker(&s->m_signalSlotLock, &r->m_signalSlotLock);
-    if (s->m_wasDeleted || r->m_wasDeleted)
+    if ((s->m_postState.value() | r->m_postState.value()) & iThreadData::Closing)
         return false;
 
     do {
@@ -943,14 +1139,15 @@ bool iObject::connectImpl(const _iConnection& conn)
     if (IX_NULLPTR == r->m_threadData.load())
         return false;
 
-    _iConnection* c = conn.clone();
-    c->ref(); // both link sender/reciver
-
     _iObjectConnectionList* connectionLists = s->m_connectionLists.load();
     if (IX_NULLPTR == connectionLists) {
         connectionLists = new _iObjectConnectionList();
         s->m_connectionLists = connectionLists;
     }
+
+    _iConnectionList* connectionlist = ensureConnectionList(connectionLists, conn._signal);
+    _iConnection* c = copy.release();
+    c->ref(); // sender and receiver each own one reference
 
     // Writers are serialized by the sender lock. Publish this id only after the
     // connection is fully linked so lock-free emitters never observe a partial node.
@@ -963,7 +1160,6 @@ bool iObject::connectImpl(const _iConnection& conn)
     if (c->_next)
         c->_next->_prev = &c->_next;
 
-    _iConnectionList* connectionlist = ensureConnectionList(connectionLists, c->_signal);
     if (connectionlist->last) {
         _iConnection* previous = connectionlist->last;
         c->_prevConnectionList = previous;
@@ -1078,8 +1274,8 @@ void iObject::emitImpl(const char* name, _iMemberFunction signal, void *args, vo
     if (0 != m_blockSig.value())
         return;
 
-    iThreadData* currentThreadData = iThreadData::current();
-    const bool inSenderThread = (currentThreadData == this->m_threadData.load());
+    iThreadData* currentThreadData = iThreadData::current(false);
+    const bool inSenderThread = (currentThreadData && currentThreadData == this->m_threadData.load());
 
     // ~iObject() runs on the object's own thread by contract, so only a cross-thread emit
     // can race it. Announce before loading the list: the destructor publishes the null and
@@ -1099,20 +1295,20 @@ void iObject::emitImpl(const char* name, _iMemberFunction signal, void *args, vo
     if (IX_NULLPTR == connectionLists)
         return;
 
-    const xuint64 highestId = connectionLists->currentConnectionId;
-    if (0 == highestId) {
-        releaseConnectionData(connectionLists);
-        return;
-    }
+    // Slots and argument copies are user code: give the reference back on every way out.
+    struct Release {
+        void operator()(_iObjectConnectionList* lists) const { releaseConnectionData(lists); }
+    };
+    std::unique_ptr<_iObjectConnectionList, Release> reference(connectionLists);
 
-    _iConnection* conn = IX_NULLPTR;
-    _iConnectionList* connectionList = findConnectionList(connectionLists, signal);
-    if (IX_NULLPTR != connectionList)
-        conn = connectionList->first.load();
-    if (IX_NULLPTR == conn) {
-        releaseConnectionData(connectionLists);
+    const xuint64 highestId = connectionLists->currentConnectionId;
+    _iConnectionList* connectionList = highestId ? findConnectionList(connectionLists, signal) : IX_NULLPTR;
+    _iConnection* conn = connectionList ? connectionList->first.load() : IX_NULLPTR;
+    if (IX_NULLPTR == conn)
         return;
-    }
+
+    if (!currentThreadData)
+        currentThreadData = iThreadData::current();
 
     if (!inSenderThread) {
         ilog_info("obj[", this, " ", objectName(), "@", metaObject()->className(), "::", name, "] signal not emit at sender thread");
@@ -1136,18 +1332,20 @@ void iObject::emitImpl(const char* name, _iMemberFunction signal, void *args, vo
             if (IX_NULLPTR == receiver) continue;
             receiverInSameThread = (currentThreadData == receiver->m_threadData.load());
         } else {
-            // ~iObject() clears _receiver under this lock before its final m_inFlight wait,
-            // so a receiver seen here stays alive until the pin below is dropped.
+            // Pin cross-thread receivers until publication. A local queued
+            // connection may re-enter destruction in the compression hook.
             iScopedLock<iMutex> locker(m_signalSlotLock);
             receiver = const_cast<iObject*>(conn->_receiver.load());
             if (IX_NULLPTR == receiver) continue;
             receiverInSameThread = (currentThreadData == receiver->m_threadData.load());
-            if (!(AutoConnection == _type && receiverInSameThread))
+            if (!receiverInSameThread)
                 ++receiver->m_inFlight;
         }
 
         if ((AutoConnection == _type && receiverInSameThread)
             || (DirectConnection == _type)) {
+            if (receiverInSameThread)
+                iThreadData::AffinityGuard::waitIfMoving(receiver);
             // No per-connection pin needed: orphan reclaim is gated on the connection data
             // reference this emission already holds, and that is the only path that frees c.
             // The receiver is deliberately not pinned. On its own thread nothing can be
@@ -1157,29 +1355,34 @@ void iObject::emitImpl(const char* name, _iMemberFunction signal, void *args, vo
             iMetaCallEvent propertyArg;
             _iSender sender(receiver, this, receiverInSameThread);
             conn->emits(propertyArg.arg(IX_NULLPTR, args, conn->_argWrapper, conn->_argDeleter, conn->_isArgAdapter), ret);
-        } else if (BlockingQueuedConnection != _type) {
-            conn->ref();
-            iMetaCallEvent* event = new iMetaCallEvent;
-            event->arg(conn, args, conn->_argWrapper, conn->_argDeleter);
-            iCoreApplication::postEvent(receiver, event);
-            --receiver->m_inFlight;
         } else {
-            if (receiverInSameThread) {
+            if (BlockingQueuedConnection == _type && receiverInSameThread) {
                 ilog_warn("obj[", this, " ", objectName(), "@", metaObject()->className(), "::", name, "] Dead lock detected while activating a BlockingQueuedConnection: "
                     "receiver ", receiver, " ", receiver->objectName(), "@", receiver->metaObject()->className());
+                continue;
             }
 
-            conn->ref();
+            struct Unpin {
+                void operator()(iObject* pinned) const { --pinned->m_inFlight; }
+            };
+            std::unique_ptr<iObject, Unpin> pin(receiverInSameThread ? IX_NULLPTR : receiver);
+            if (BlockingQueuedConnection != _type) {
+                std::unique_ptr<iMetaCallEvent> event(new iMetaCallEvent);
+                conn->ref();
+                event->arg(conn, args, conn->_argWrapper, conn->_argDeleter);
+                iCoreApplication::postEvent(receiver, event.release());
+                continue;
+            }
+
             iSemaphore semaphore;
-            iMetaCallEvent* event = new iMetaCallEvent(&semaphore);
+            std::unique_ptr<iMetaCallEvent> event(new iMetaCallEvent(&semaphore, currentThreadData));
+            conn->ref();
             event->arg(conn, args, conn->_argWrapper, conn->_argDeleter);
-            iCoreApplication::postEvent(receiver, event);
-            --receiver->m_inFlight;
+            iCoreApplication::postEvent(receiver, event.release());
+            pin.reset();
             semaphore.acquire();
         }
     } while ((conn = conn->_nextConnectionList.load()) != IX_NULLPTR);
-
-    releaseConnectionData(connectionLists);
 }
 
 struct iMetaObjectNode
@@ -1344,24 +1547,12 @@ bool iObject::event(iEvent *e)
         iMetaCallEvent* event = static_cast<iMetaCallEvent*>(e);
         _iSender sender(const_cast<iObject*>(this), const_cast<iObject*>(event->connection->_sender), true);
         event->connection->emits(event->arguments.data(), IX_NULLPTR);
+        if (event->deliveredFlag)
+            *event->deliveredFlag = true;
         break;
     }
 
-    case iEvent::ThreadChange: {
-        iEventDispatcher *eventDispatcher = m_threadData->dispatcher.load();
-        if (eventDispatcher) {
-            std::list<iEventDispatcher::TimerInfo> timers = eventDispatcher->registeredTimers(this);
-            if (!timers.empty()) {
-                // do not to release our timer ids back to the pool (since the timer ids are moving to a new thread).
-                eventDispatcher->unregisterTimers(this, false);
-
-                invokeMethod(this, &iObject::reregisterTimers, new std::list<iEventDispatcher::TimerInfo>(timers), QueuedConnection);
-            }
-        }
-
-        break;
-    }
-
+    case iEvent::ThreadChange:
     case iEvent::ChildAdded:
     case iEvent::ChildRemoved:
         break;
@@ -1375,30 +1566,6 @@ bool iObject::event(iEvent *e)
     }
 
     return true;
-}
-
-void iObject::reregisterTimers(void* args)
-{
-    std::list<iEventDispatcher::TimerInfo>* timerList = static_cast<std::list<iEventDispatcher::TimerInfo>*>(args);
-    iEventDispatcher *eventDispatcher = m_threadData->dispatcher.load();
-    // timers stopped or restarted by calls queued ahead of this one must not come back
-    const std::list<iEventDispatcher::TimerInfo> current = eventDispatcher->registeredTimers(this);
-
-    for (std::list<iEventDispatcher::TimerInfo>::const_iterator it = timerList->begin();
-         it != timerList->end();
-         ++it) {
-        const iEventDispatcher::TimerInfo& ti = *it;
-        if (m_runningTimers.indexOf(ti.timerId) < 0)
-            continue;
-        bool registered = false;
-        for (std::list<iEventDispatcher::TimerInfo>::const_iterator cit = current.begin(); cit != current.end(); ++cit)
-            registered = registered || (cit->timerId == ti.timerId);
-        if (registered)
-            continue;
-        eventDispatcher->reregisterTimer(ti.timerId, ti.interval, ti.timerType, this, ti.userdata);
-    }
-
-    delete timerList;
 }
 
 bool iObject::invokeMethodImpl(const _iConnection& c, void* args)
@@ -1421,6 +1588,8 @@ bool iObject::invokeMethodImpl(const _iConnection& c, void* args)
     uint _type = connectionType;
     if ((AutoConnection == _type && receiverInSameThread)
         || (DirectConnection == _type)) {
+        if (receiverInSameThread)
+            iThreadData::AffinityGuard::waitIfMoving(receiver);
         _iSender sender(const_cast<iObject*>(receiver), const_cast<iObject*>(c._sender), receiverInSameThread);
         c.emits(args, IX_NULLPTR);
         return true;
@@ -1428,23 +1597,24 @@ bool iObject::invokeMethodImpl(const _iConnection& c, void* args)
         if (receiverInSameThread) {
             ilog_warn("iObject Dead lock detected while activating a BlockingQueuedConnection: "
                 "receiver ", receiver, " ", receiver->objectName(), "@", receiver->metaObject()->className());
+            return false;
         }
 
         iSemaphore semaphore;
-        _iConnection* _cloned = const_cast<_iConnection*>(&c);
-
-        _cloned->ref();
-        iMetaCallEvent* event = new iMetaCallEvent(&semaphore);
-        event->arg(_cloned, args, _cloned->_argWrapper, _cloned->_argDeleter);
-        iCoreApplication::postEvent(receiver, event);
+        bool delivered = false;
+        _iConnection* connection = const_cast<_iConnection*>(&c);
+        connection->ref();
+        std::unique_ptr<iMetaCallEvent> event(new iMetaCallEvent(&semaphore, currentThreadData, &delivered));
+        event->arg(connection, args, connection->_argWrapper, connection->_argDeleter);
+        iCoreApplication::postEvent(receiver, event.release());
         semaphore.acquire();
-        return true;
+        return delivered;
     }
 
-    iMetaCallEvent* event = new iMetaCallEvent;
+    std::unique_ptr<iMetaCallEvent> event(new iMetaCallEvent);
     _iConnection* _cloned = c.clone(event->connStorage.buf, static_cast<int>(sizeof(event->connStorage.buf)));
     event->arg(_cloned, args, _cloned->_argWrapper, _cloned->_argDeleter);
-    iCoreApplication::postEvent(receiver, event);
+    iCoreApplication::postEvent(receiver, event.release());
     return true;
 }
 
